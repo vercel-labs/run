@@ -1,5 +1,14 @@
 # run
 
+## 2.1.14
+
+### Patch Changes
+
+- 3a86166: fix: tighten validation when deserializing run values
+- 39ec922: Add per-invocation `reserveWorkers` to leave worker and dynamic memory headroom for other callers when admitting lower-priority work.
+
+  Count initialized workers once against available memory, track pending worker allocations until sandbox initialization, and report when requested headroom causes an admission refusal.
+
 ## 2.1.13
 
 ### Patch Changes
