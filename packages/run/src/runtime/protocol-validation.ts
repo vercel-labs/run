@@ -85,10 +85,10 @@ const isDeterminism = (value: unknown): boolean => {
   );
 };
 
-const assertReady = (value: Record<string, unknown>): void => {
+const assertWorkerLifecycle = (value: Record<string, unknown>): void => {
   assertExactKeys(value, ['invocationId', 'type']);
   if (!isIdentifier(value.invocationId)) {
-    throw invalidMessage('ready');
+    throw invalidMessage(String(value.type));
   }
 };
 
@@ -284,8 +284,8 @@ export const assertWorkerToMainMessage: AssertWorkerToMainMessage = value => {
     assertResult(value);
     return;
   }
-  if (value.type === 'ready') {
-    assertReady(value);
+  if (value.type === 'ready' || value.type === 'started') {
+    assertWorkerLifecycle(value);
     return;
   }
   throw invalidMessage('worker-to-main');

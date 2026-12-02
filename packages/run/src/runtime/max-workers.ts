@@ -6,6 +6,13 @@ const DEFAULT_WORKER_OVERHEAD_BYTES = 48 * 1024 * 1024;
 let configuredMaxWorkers: number | undefined;
 let memoryBudgetBytes: number | undefined;
 let reservedMemoryBytes = 0;
+let pendingMemoryBytes = 0;
+
+/** @internal */
+export interface WorkerMemoryReservation {
+  readonly bytes: number;
+  state: 'pending' | 'started' | 'released';
+}
 
 const availableMemory = (): number => {
   const processWithAvailableMemory = process as typeof process & {
@@ -23,6 +30,25 @@ const estimatedWorkerBytes = (
   additionalMemoryBytes = 0,
 ): number =>
   memoryLimitBytes + DEFAULT_WORKER_OVERHEAD_BYTES + additionalMemoryBytes;
+
+// The snapshot bounds the estimated cost of every admitted invocation. Live
+// availability already reflects initialized workers, so subtract only workers
+// whose sandbox has not started yet from that separate bound.
+const getWorkerMemoryBudget = (
+  workerBytes: number,
+): { budgetBytes: number; freeBytes: number } => {
+  const liveBytes = availableMemory();
+  const budgetBytes = memoryBudgetBytes ?? Math.max(workerBytes, liveBytes);
+  return {
+    budgetBytes,
+    freeBytes: Math.min(
+      budgetBytes - reservedMemoryBytes,
+      reservedMemoryBytes === 0
+        ? Math.max(workerBytes, liveBytes)
+        : Math.max(0, liveBytes - pendingMemoryBytes),
+    ),
+  };
+};
 
 /**
  * Sets the process-global maximum number of active run workers.
@@ -50,9 +76,11 @@ export const setMaxWorkers = (maxWorkers?: number): void => {
  * @internal
  */
 export const getMaxWorkers = ({
+  activeInvocations = 0,
   additionalMemoryBytes = 0,
   memoryLimitBytes,
 }: {
+  activeInvocations?: number;
   additionalMemoryBytes?: number;
   memoryLimitBytes: number;
 }): number => {
@@ -60,39 +88,65 @@ export const getMaxWorkers = ({
     return configuredMaxWorkers;
   }
 
-  const memoryBasedMaxWorkers = Math.floor(
-    availableMemory() /
-      estimatedWorkerBytes(memoryLimitBytes, additionalMemoryBytes),
+  const workerBytes = estimatedWorkerBytes(
+    memoryLimitBytes,
+    additionalMemoryBytes,
   );
-  return Math.max(1, Math.min(DEFAULT_MAX_WORKERS_CAP, memoryBasedMaxWorkers));
+  const { freeBytes } = getWorkerMemoryBudget(workerBytes);
+  return Math.max(
+    1,
+    Math.min(
+      DEFAULT_MAX_WORKERS_CAP,
+      activeInvocations + Math.floor(freeBytes / workerBytes),
+    ),
+  );
 };
 
 /**
  * Reserves the estimated memory for an invocation before it can allocate.
+ * Checks optional worker headroom at the same estimated size, but reserves
+ * only the admitted invocation so other callers can use that headroom.
  *
- * Returns the reservation size, zero when an explicit count cap is configured,
- * or `undefined` when the dynamic memory budget is exhausted.
+ * Returns a reservation (unmetered with an explicit cap), `undefined` when
+ * the invocation does not fit, or `'reserve'` when only its headroom does not.
  *
  * @internal
  */
 export const reserveWorkerMemory = (
   memoryLimitBytes: number,
   additionalMemoryBytes = 0,
-): number | undefined => {
+  reserveWorkers = 0,
+): WorkerMemoryReservation | 'reserve' | undefined => {
   if (configuredMaxWorkers !== undefined) {
-    return 0;
+    return { bytes: 0, state: 'started' };
   }
 
   const reservationBytes = estimatedWorkerBytes(
     memoryLimitBytes,
     additionalMemoryBytes,
   );
-  memoryBudgetBytes ??= Math.max(reservationBytes, availableMemory());
-  if (reservedMemoryBytes + reservationBytes > memoryBudgetBytes) {
+  const { budgetBytes, freeBytes } = getWorkerMemoryBudget(reservationBytes);
+  if (reservationBytes > freeBytes) {
     return undefined;
   }
+  if (reservationBytes * (reserveWorkers + 1) > freeBytes) {
+    return 'reserve';
+  }
+  memoryBudgetBytes = budgetBytes;
   reservedMemoryBytes += reservationBytes;
-  return reservationBytes;
+  pendingMemoryBytes += reservationBytes;
+  return { bytes: reservationBytes, state: 'pending' };
+};
+
+/** Stops charging initialized workers against live free memory. @internal */
+export const markWorkerMemoryStarted = (
+  reservation: WorkerMemoryReservation,
+): void => {
+  if (reservation.state !== 'pending') {
+    return;
+  }
+  pendingMemoryBytes -= reservation.bytes;
+  reservation.state = 'started';
 };
 
 /**
@@ -100,11 +154,15 @@ export const reserveWorkerMemory = (
  *
  * @internal
  */
-export const releaseWorkerMemory = (reservationBytes: number): void => {
-  if (reservationBytes === 0) {
+export const releaseWorkerMemory = (
+  reservation: WorkerMemoryReservation,
+): void => {
+  if (reservation.state === 'released') {
     return;
   }
-  reservedMemoryBytes = Math.max(0, reservedMemoryBytes - reservationBytes);
+  markWorkerMemoryStarted(reservation);
+  reservation.state = 'released';
+  reservedMemoryBytes -= reservation.bytes;
   if (reservedMemoryBytes === 0) {
     memoryBudgetBytes = undefined;
   }

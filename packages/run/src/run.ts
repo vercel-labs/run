@@ -177,6 +177,22 @@ const validateHostFunctions = (
   return hostFunctionManifest;
 };
 
+const copyRunInput = <TOKEN>(
+  input: RunInput<TOKEN>,
+): RunInput<TOKEN> & { reserveWorkers: number } => {
+  // Spread reads own enumerable getters once, with the original receiver.
+  // Read inherited or non-enumerable reserves only when spread omitted it.
+  const copy = { ...input };
+  const value = Object.hasOwn(copy, 'reserveWorkers')
+    ? copy.reserveWorkers
+    : input.reserveWorkers;
+  const reserveWorkers = value === undefined ? 0 : value;
+  if (!Number.isSafeInteger(reserveWorkers) || reserveWorkers < 0) {
+    throw new TypeError('reserveWorkers must be a non-negative safe integer.');
+  }
+  return { ...copy, reserveWorkers };
+};
+
 /** Creates a runner with shared defaults. */
 export const createRunner = <TOKEN = string>(
   options: RunnerOptions<TOKEN> = {},
@@ -253,7 +269,7 @@ export const createRunner = <TOKEN = string>(
         );
       }
       const value = await runManaged({
-        ...input,
+        ...copyRunInput(input),
         continuationAudience,
         continuationCodec,
         continuationEnabled:

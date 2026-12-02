@@ -2,6 +2,7 @@ import os from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   getMaxWorkers,
+  markWorkerMemoryStarted,
   releaseWorkerMemory,
   reserveWorkerMemory,
   setMaxWorkers,
@@ -64,23 +65,23 @@ describe('max workers', () => {
     const mib = 1024 * 1024;
     vi.spyOn(process, 'availableMemory').mockReturnValue(200 * mib);
     const largeReservation = reserveWorkerMemory(128 * mib);
-    if (largeReservation === undefined) {
-      throw new Error('Expected the first worker reservation to succeed.');
+    if (typeof largeReservation !== 'object') {
+      throw new TypeError('Expected the first worker reservation to succeed.');
     }
 
     try {
-      expect(largeReservation).toBe(176 * mib);
+      expect(largeReservation.bytes).toBe(176 * mib);
       expect(reserveWorkerMemory(16 * mib)).toBeUndefined();
     } finally {
       releaseWorkerMemory(largeReservation);
     }
 
     const smallReservation = reserveWorkerMemory(16 * mib);
-    if (smallReservation === undefined) {
-      throw new Error('Expected released capacity to be reusable.');
+    if (typeof smallReservation !== 'object') {
+      throw new TypeError('Expected released capacity to be reusable.');
     }
     try {
-      expect(smallReservation).toBe(64 * mib);
+      expect(smallReservation.bytes).toBe(64 * mib);
     } finally {
       releaseWorkerMemory(smallReservation);
     }
@@ -97,9 +98,118 @@ describe('max workers', () => {
       }),
     ).toBe(2);
     const reservation = reserveWorkerMemory(16 * mib, 16 * mib);
-    expect(reservation).toBe(80 * mib);
-    if (reservation !== undefined) {
+    expect(reservation).toMatchObject({ bytes: 80 * mib });
+    if (typeof reservation === 'object') {
       releaseWorkerMemory(reservation);
+    }
+  });
+
+  it('checks headroom without reserving memory on behalf of future workers', () => {
+    const mib = 1024 * 1024;
+    vi.spyOn(process, 'availableMemory').mockReturnValue(160 * mib);
+    const reservation = reserveWorkerMemory(16 * mib, 16 * mib, 1);
+    expect(reservation).toMatchObject({ bytes: 80 * mib });
+    if (typeof reservation !== 'object') {
+      throw new TypeError('Expected headroom admission to succeed.');
+    }
+    try {
+      const remaining = reserveWorkerMemory(16 * mib, 16 * mib);
+      expect(remaining).toMatchObject({ bytes: 80 * mib });
+      if (typeof remaining === 'object') {
+        releaseWorkerMemory(remaining);
+      }
+    } finally {
+      releaseWorkerMemory(reservation);
+    }
+  });
+
+  it('does not retain a memory snapshot after refusing headroom', () => {
+    const mib = 1024 * 1024;
+    const availableMemorySpy = vi
+      .spyOn(process, 'availableMemory')
+      .mockReturnValue(160 * mib);
+    expect(reserveWorkerMemory(16 * mib, 16 * mib, 2)).toBe('reserve');
+
+    availableMemorySpy.mockReturnValue(240 * mib);
+    const reservation = reserveWorkerMemory(16 * mib, 16 * mib, 2);
+    expect(reservation).toMatchObject({ bytes: 80 * mib });
+    if (typeof reservation === 'object') {
+      releaseWorkerMemory(reservation);
+    }
+  });
+
+  it('counts initialized workers once as live available memory drops', () => {
+    const mib = 1024 * 1024;
+    const workerBytes = 64 * mib;
+    const availableMemorySpy = vi
+      .spyOn(process, 'availableMemory')
+      .mockReturnValue(3 * workerBytes);
+    const reservations = [];
+    try {
+      for (let index = 0; index < 3; index += 1) {
+        const reservation = reserveWorkerMemory(
+          16 * mib,
+          0,
+          index === 0 ? 1 : 0,
+        );
+        if (typeof reservation !== 'object') {
+          throw new TypeError('Expected remaining capacity to be usable.');
+        }
+        reservations.push(reservation);
+        markWorkerMemoryStarted(reservation);
+        availableMemorySpy.mockReturnValue((2 - index) * workerBytes);
+      }
+      expect(reserveWorkerMemory(16 * mib)).toBeUndefined();
+    } finally {
+      for (const reservation of reservations) {
+        releaseWorkerMemory(reservation);
+      }
+    }
+  });
+
+  it('does not spend the same live memory on simultaneous pending workers', () => {
+    const mib = 1024 * 1024;
+    const availableMemorySpy = vi
+      .spyOn(process, 'availableMemory')
+      .mockReturnValue(256 * mib);
+    const holder = reserveWorkerMemory(16 * mib, 0, 1);
+    if (typeof holder !== 'object') {
+      throw new TypeError('Expected holder admission.');
+    }
+    markWorkerMemoryStarted(holder);
+    availableMemorySpy.mockReturnValue(64 * mib);
+    const pending = reserveWorkerMemory(16 * mib);
+    try {
+      expect(pending).toMatchObject({ bytes: 64 * mib });
+      expect(reserveWorkerMemory(16 * mib)).toBeUndefined();
+    } finally {
+      if (typeof pending === 'object') {
+        releaseWorkerMemory(pending);
+      }
+      releaseWorkerMemory(holder);
+    }
+  });
+
+  it('does not let late start or repeated release erase another reservation', () => {
+    const mib = 1024 * 1024;
+    vi.spyOn(process, 'availableMemory').mockReturnValue(128 * mib);
+    const first = reserveWorkerMemory(16 * mib);
+    const second = reserveWorkerMemory(16 * mib);
+    if (typeof first !== 'object' || typeof second !== 'object') {
+      throw new TypeError('Expected both reservations.');
+    }
+    releaseWorkerMemory(first);
+    releaseWorkerMemory(first);
+    markWorkerMemoryStarted(first);
+    const replacement = reserveWorkerMemory(16 * mib);
+    try {
+      expect(replacement).toMatchObject({ bytes: 64 * mib });
+      expect(reserveWorkerMemory(16 * mib)).toBeUndefined();
+    } finally {
+      releaseWorkerMemory(second);
+      if (typeof replacement === 'object') {
+        releaseWorkerMemory(replacement);
+      }
     }
   });
 
