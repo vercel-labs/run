@@ -1,5 +1,5 @@
 ---
-'run': minor
+'run': patch
 ---
 
 Add per-invocation `reserveWorkers` to leave worker and dynamic memory headroom for other callers when admitting lower-priority work.
