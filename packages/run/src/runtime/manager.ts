@@ -51,9 +51,11 @@ import type {
 } from '../types.js';
 import {
   getMaxWorkers,
+  markWorkerMemoryStarted,
   releaseWorkerMemory,
   reserveWorkerMemory,
 } from './max-workers.js';
+import type { WorkerMemoryReservation } from './max-workers.js';
 import type {
   MainToWorkerMessage,
   WorkerBridgeResponse,
@@ -371,6 +373,7 @@ async function discardContinuationOperationResult<T>(
 }
 
 export async function runManaged(input: InternalRunInput): Promise<RunResult> {
+  const { reserveWorkers } = input;
   const normalizedOptions = normalizeOptions(input.limits);
   const deadlineMs = Date.now() + normalizedOptions.timeoutMs;
   if (input.abortSignal?.aborted) {
@@ -403,18 +406,29 @@ export async function runManaged(input: InternalRunInput): Promise<RunResult> {
     );
   }
   const maxWorkers = getMaxWorkers({
+    activeInvocations,
     additionalMemoryBytes: syncBridgeBytes,
     memoryLimitBytes: normalizedOptions.memoryLimitBytes,
   });
   if (activeInvocations >= maxWorkers) {
     throw new RunConcurrencyError(maxWorkers);
   }
-  const reservedMemoryBytes = reserveWorkerMemory(
+  const memoryReservation = reserveWorkerMemory(
     normalizedOptions.memoryLimitBytes,
     syncBridgeBytes,
+    reserveWorkers,
   );
-  if (reservedMemoryBytes === undefined) {
+  if (memoryReservation === undefined) {
     throw new RunConcurrencyError(Math.max(1, activeInvocations));
+  }
+  if (
+    reserveWorkers > maxWorkers - activeInvocations - 1 ||
+    memoryReservation === 'reserve'
+  ) {
+    if (memoryReservation !== 'reserve') {
+      releaseWorkerMemory(memoryReservation);
+    }
+    throw new RunConcurrencyError(maxWorkers, reserveWorkers);
   }
   activeInvocations += 1;
   try {
@@ -454,6 +468,7 @@ export async function runManaged(input: InternalRunInput): Promise<RunResult> {
       ...(continuationState === undefined ? {} : { continuationState }),
       deadlineMs,
       maxWorkers,
+      memoryReservation,
       normalizedOptions: workerOptions,
       originalSource: input.source,
       resolutions: normalizedResolutions,
@@ -466,7 +481,7 @@ export async function runManaged(input: InternalRunInput): Promise<RunResult> {
   } finally {
     releaseInvocationSlot(
       normalizedOptions.memoryLimitBytes,
-      reservedMemoryBytes,
+      memoryReservation,
     );
   }
 }
@@ -495,6 +510,7 @@ function startWorkerRun({
   normalizedOptions,
   timeoutErrorMs,
   maxWorkers,
+  memoryReservation,
   scopeHash,
   deadlineMs,
 }: InternalRunInput & {
@@ -504,6 +520,7 @@ function startWorkerRun({
   normalizedOptions: NormalizedRunOptions;
   timeoutErrorMs: number;
   maxWorkers: number;
+  memoryReservation: WorkerMemoryReservation;
   scopeHash: string;
   deadlineMs: number;
 }): ManagedWorkerRun {
@@ -550,6 +567,7 @@ function startWorkerRun({
   let suspensionSettling = false;
   let interruptedResultPending: RunInterruptedResult | undefined;
   let workerReady = false;
+  let workerStarted = false;
   let workerIdleRequestCount = 0;
   let workerIdleResponseCount = 0;
   let bridgeResponsesSent = 0;
@@ -844,6 +862,20 @@ function startWorkerRun({
           { invocationId, messageType: message.type },
         ),
       );
+      return;
+    }
+
+    if (message.type === 'started') {
+      if (workerStarted) {
+        failTerminal(
+          new RunProtocolError(
+            `Worker sent duplicate started message for invocation ${invocationId}.`,
+          ),
+        );
+        return;
+      }
+      workerStarted = true;
+      markWorkerMemoryStarted(memoryReservation);
       return;
     }
 
@@ -1902,11 +1934,12 @@ function trimIdleWorkers(maxIdleWorkers: number): void {
 
 function releaseInvocationSlot(
   memoryLimitBytes: number,
-  reservedMemoryBytes: number,
+  memoryReservation: WorkerMemoryReservation,
 ): void {
   activeInvocations = Math.max(0, activeInvocations - 1);
-  releaseWorkerMemory(reservedMemoryBytes);
+  releaseWorkerMemory(memoryReservation);
   const maxWorkers = getMaxWorkers({
+    activeInvocations,
     memoryLimitBytes,
   });
   trimIdleWorkers(Math.max(0, maxWorkers - activeInvocations));

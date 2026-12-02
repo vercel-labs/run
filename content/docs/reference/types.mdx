@@ -106,6 +106,13 @@ import type {
                 required: false,
                 description: 'Per-run resource limits.',
               },
+              reserveWorkers: {
+                type: 'number',
+                typeDescription: 'number',
+                required: false,
+                description:
+                  'Worker headroom checked at admission. Must be a non-negative safe integer. Default: 0.',
+              },
               continuation: {
                 type: 'TOKEN',
                 typeDescription: 'TOKEN',

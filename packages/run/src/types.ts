@@ -147,6 +147,15 @@ export interface RunInput<TOKEN = unknown> {
   moduleLoader?: RunModuleLoader;
   abortSignal?: AbortSignal;
   limits?: RunLimits;
+  /**
+   * Minimum worker headroom required after admitting this invocation.
+   * Must be a non-negative safe integer. Under the dynamic default, memory
+   * headroom is estimated at this invocation's size, including bridge buffers.
+   * Rejects with `RUN_CONCURRENCY_LIMIT` when headroom is unavailable.
+   *
+   * @default `0`
+   */
+  reserveWorkers?: number;
   continuation?: TOKEN;
   /**
    * Resolutions for a non-empty subset of pending interruptions. Required when
@@ -306,6 +315,7 @@ export interface Runner<TOKEN = unknown> {
 
 /** @internal */
 export interface InternalRunInput extends RunInput<unknown> {
+  reserveWorkers: number;
   hostFunctions: HostFunctions;
   hostFunctionManifest: HostFunctionManifest;
   syncHostFunctions: SyncHostFunctions;

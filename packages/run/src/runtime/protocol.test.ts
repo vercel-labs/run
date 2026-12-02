@@ -98,6 +98,8 @@ describe('worker protocol hardening', () => {
     {},
     { type: 'unknown' },
     { extra: true, invocationId: 'run-1', type: 'ready' },
+    { extra: true, invocationId: 'run-1', type: 'started' },
+    { invocationId: '', type: 'started' },
     {
       invocationId: 'run-1',
       requestCount: -1,
@@ -197,6 +199,10 @@ describe('worker protocol hardening', () => {
         },
       },
       { direction: 'worker', value: { invocationId: 'run-a', type: 'ready' } },
+      {
+        direction: 'worker',
+        value: { invocationId: 'run-a', type: 'started' },
+      },
       {
         direction: 'worker',
         value: {

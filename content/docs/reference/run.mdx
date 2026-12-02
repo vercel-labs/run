@@ -259,6 +259,13 @@ import { run } from 'run';
         </>
       ),
     },
+    reserveWorkers: {
+      type: 'number',
+      typeDescription: 'number',
+      required: false,
+      description:
+        "Minimum worker headroom required after admitting this invocation. Must be a non-negative safe integer. The dynamic default also checks memory headroom at this invocation's estimated size, including bridge buffers. Rejects with RUN_CONCURRENCY_LIMIT when unavailable. Default: 0.",
+    },
     continuation: {
       type: 'string',
       typeDescription: 'string',

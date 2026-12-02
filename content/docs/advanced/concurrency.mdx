@@ -87,6 +87,43 @@ can consume more memory than the configured guest `memoryLimitBytes`, so
 
 ## Admission
 
+An invocation keeps its worker while awaiting host functions. Lower-priority
+work can leave headroom for other callers with `reserveWorkers`:
+
+```ts
+const result = await runner.run({
+  source,
+  hostFunctions,
+  reserveWorkers: 1,
+});
+```
+
+Admission rejects with `RUN_CONCURRENCY_LIMIT` if starting the invocation would
+leave fewer than `reserveWorkers` free worker slots. The option defaults to `0`
+and must be a non-negative safe integer. With a cap of two, one invocation
+passing `reserveWorkers: 1` can start, and calls without a reserve can use the
+remaining slot.
+
+Under the dynamic default, admission also checks remaining memory at the
+incoming invocation's estimated size, including bridge buffers. This headroom
+is available to other callers rather than dedicated to one runner, and does
+not guarantee admission for a later invocation requiring more memory. An
+explicit `setMaxWorkers()` cap continues to replace the dynamic memory
+heuristic. Headroom is checked separately on each invocation, including
+continuation resumes.
+
+Dynamic admission checks both a snapshot budget for all active worker estimates
+and current available memory. Estimates for workers still initializing are
+subtracted from live availability until the sandbox reports that it has
+initialized. This prevents simultaneous admissions from spending the same free
+memory without continuing to charge initialized workers twice. Later guest
+heap growth and unrelated allocations still make this an estimate.
+
+The reserve applies only at admission. It is not held as a persistent claim
+over other callers. A refusal caused only by headroom includes the caller's
+`reserveWorkers` in `RunConcurrencyError.details`; ordinary capacity failures
+keep the existing error shape.
+
 Decide what happens when all workers are busy. An HTTP service can reject the
 request with backpressure:
 

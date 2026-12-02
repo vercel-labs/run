@@ -310,6 +310,10 @@ async function execute(message: WorkerRunMessage): Promise<string> {
     registerTrustedErrorHandle = guestRuntimeHandles.registerTrustedError;
     resetDateNowHandle = guestRuntimeHandles.resetDateNow;
     serializeJsonPayloadHandle = guestRuntimeHandles.serializeJsonPayload;
+    parentPort?.postMessage({
+      invocationId: message.invocationId,
+      type: 'started',
+    });
     // The clock runs for the whole evaluation; resolveQuickJSPromise stops it
     // while awaiting the host, and bridge responses restart it for guest jobs.
     const valueJson = await guestClock.measureAsync(() =>

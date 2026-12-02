@@ -67,6 +67,11 @@ export interface WorkerReadyMessage {
   invocationId: string;
 }
 
+export interface WorkerStartedMessage {
+  type: 'started';
+  invocationId: string;
+}
+
 export interface WorkerBridgeIdleMessage {
   type: 'bridge-idle';
   invocationId: string;
@@ -78,6 +83,7 @@ export type WorkerToMainMessage =
   | WorkerHostFunctionRequest
   | WorkerBridgeIdleMessage
   | WorkerResultMessage
+  | WorkerStartedMessage
   | WorkerReadyMessage;
 
 export type MainToWorkerMessage =

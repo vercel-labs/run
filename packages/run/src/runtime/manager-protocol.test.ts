@@ -176,6 +176,27 @@ describe('manager protocol state machine', () => {
 
   it.each([
     {
+      message: /duplicate started/u,
+      messages: (invocationId: string) => [
+        { invocationId, type: 'started' },
+        { invocationId, type: 'started' },
+      ],
+      name: 'duplicate start',
+    },
+    {
+      message: /invocationId mismatch/u,
+      messages: () => [{ invocationId: 'stale-run', type: 'started' }],
+      name: 'start for another invocation',
+    },
+    {
+      message: /started after its terminal result/u,
+      messages: (invocationId: string) => [
+        { invocationId, success: true, type: 'result', valueJson: '[1]' },
+        { invocationId, type: 'started' },
+      ],
+      name: 'start after result',
+    },
+    {
       message: /ready without a result/u,
       messages: (invocationId: string) => [{ invocationId, type: 'ready' }],
       name: 'ready before result',

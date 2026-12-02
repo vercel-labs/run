@@ -28,35 +28,41 @@ describe('run admission and source transformation', () => {
     expect(transformSourceSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('rejects an invocation at capacity before transforming its source', async () => {
-    setMaxWorkers(1);
-    const hostFunctionStarted = createPromiseWithResolvers<null>();
-    const releaseHostFunction = createPromiseWithResolvers<null>();
-    const activeRun = run({
-      hostFunctions: {
-        tools: {
-          wait: async () => {
-            hostFunctionStarted.resolve(null);
-            await releaseHostFunction.promise;
+  it.each([0, 1])(
+    'rejects at capacity before transforming source (reserveWorkers: %i)',
+    async reserveWorkers => {
+      setMaxWorkers(1 + reserveWorkers);
+      const hostFunctionStarted = createPromiseWithResolvers<null>();
+      const releaseHostFunction = createPromiseWithResolvers<null>();
+      const activeRun = run({
+        hostFunctions: {
+          tools: {
+            wait: async () => {
+              hostFunctionStarted.resolve(null);
+              await releaseHostFunction.promise;
+            },
           },
         },
-      },
-      source: 'return await tools.wait();',
-    });
+        source: 'return await tools.wait();',
+      });
 
-    try {
-      await hostFunctionStarted.promise;
-      transformSourceSpy.mockClear();
+      try {
+        await hostFunctionStarted.promise;
+        transformSourceSpy.mockClear();
 
-      await expect(
-        run({ source: 'const value: number = 1; return value;' }),
-      ).rejects.toMatchObject({ code: 'RUN_CONCURRENCY_LIMIT' });
-      expect(transformSourceSpy).not.toHaveBeenCalled();
-    } finally {
-      releaseHostFunction.resolve(null);
-      await activeRun;
-    }
-  });
+        await expect(
+          run({
+            reserveWorkers,
+            source: 'const value: number = 1; return value;',
+          }),
+        ).rejects.toMatchObject({ code: 'RUN_CONCURRENCY_LIMIT' });
+        expect(transformSourceSpy).not.toHaveBeenCalled();
+      } finally {
+        releaseHostFunction.resolve(null);
+        await activeRun;
+      }
+    },
+  );
 
   it('reserves memory capacity before a concurrent worker allocates', async () => {
     const estimatedWorkerBytes = (64 + 48) * 1024 * 1024;
