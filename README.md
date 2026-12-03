@@ -84,9 +84,13 @@ on Node.js 20.19, 22, 24 and Bun. The private packages in `tools/test-*` pin the
 runtimes through `devEngines.runtime`; `pnpm install` downloads them and records
 their checksums in the lockfile. Change a runtime version there and run
 `pnpm install` to update it. Each runtime's tests depend on the shared package
-build and have separate cache entries. GitHub Actions handles releases.
+build and have separate cache entries. Release and website installs exclude the
+matrix packages so they do not download the test runtimes. GitHub Actions
+handles releases.
 
-Run the matrix locally with `pnpm exec turbo run test --filter='./tools/*'`.
+Run the matrix locally with `pnpm test:matrix`, which runs one runtime at a time
+to bound CPU and memory use. Vercel CI runs each task on its own machine, so the
+runtime tasks can run in parallel there.
 Fork pull requests require approval of the Vercel CI run separately from any
 deployment approval.
 

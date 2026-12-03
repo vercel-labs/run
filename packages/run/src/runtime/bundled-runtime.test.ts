@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { cp, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -48,10 +48,12 @@ describe('bundled runtime', () => {
   });
 
   it('does not export internal runtime asset subpaths', async () => {
-    const script = join(process.cwd(), `.tmp-run-subpaths-${Date.now()}.mjs`);
-    await writeFile(
-      script,
-      `
+    await expect(
+      execFileAsync(process.execPath, [
+        '--input-type=module',
+        '-e',
+        `
+        import.meta.resolve('run');
         for (const specifier of ['run/worker', 'run/quickjs-wasm', 'run/runtime/worker-source']) {
           let resolved = false;
           try {
@@ -60,15 +62,9 @@ describe('bundled runtime', () => {
           } catch {}
           if (resolved) throw new Error('Expected resolution to fail: ' + specifier);
         }
-      `,
-    );
-    try {
-      await expect(
-        execFileAsync(process.execPath, [script]),
-      ).resolves.toBeDefined();
-    } finally {
-      await unlink(script).catch(() => {});
-    }
+        `,
+      ]),
+    ).resolves.toBeDefined();
   });
 
   it('runs the inline worker without a filesystem WASM path', async () => {
