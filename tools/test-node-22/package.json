@@ -1,0 +1,17 @@
+{
+  "name": "@run/test-node-22",
+  "private": true,
+  "scripts": {
+    "test": "node --version && pnpm --filter run test:ci"
+  },
+  "devDependencies": {
+    "run": "workspace:*"
+  },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "22.23.5",
+      "onFail": "download"
+    }
+  }
+}

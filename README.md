@@ -79,10 +79,16 @@ a concrete safety reason and suppresses an actual finding; stale suppressions
 fail the scan.
 
 CI tasks are defined in `turbo.json`. Vercel CI runs the tasks tagged `ci`:
-lint and formatting, package type-checking, and the source and packaged-runtime
-tests. The packaged-runtime task depends on the package build, whose `dist/**`
-outputs are cached. GitHub Actions also runs these checks during the migration,
-including the Node.js version matrix and Bun compatibility tests.
+lint and formatting, package type-checking, and source and packaged-runtime tests
+on Node.js 20.19, 22, 24 and Bun. The private packages in `tools/test-*` pin their
+runtimes through `devEngines.runtime`; `pnpm install` downloads them and records
+their checksums in the lockfile. Change a runtime version there and run
+`pnpm install` to update it. Each runtime's tests depend on the shared package
+build and have separate cache entries. GitHub Actions handles releases.
+
+Run the matrix locally with `pnpm exec turbo run test --filter='./tools/*'`.
+Fork pull requests require approval of the Vercel CI run separately from any
+deployment approval.
 
 ## License
 

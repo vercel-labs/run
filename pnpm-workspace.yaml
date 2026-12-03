@@ -3,4 +3,5 @@ packages:
   - examples
   - examples/*
   - packages/*
+  - tools/*
   - website
