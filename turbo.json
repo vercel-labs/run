@@ -15,11 +15,20 @@
     "run#type-check": {
       "tags": ["ci"]
     },
-    "run#test:node": {
-      "tags": ["ci"]
+    "@run/test-node-20#test": {
+      "dependsOn": ["^build"],
+      "tags": ["ci", "ci:cpus:4"]
     },
-    "run#test:package:ci": {
-      "dependsOn": ["build"],
+    "@run/test-node-22#test": {
+      "dependsOn": ["^build"],
+      "tags": ["ci", "ci:cpus:4"]
+    },
+    "@run/test-node-24#test": {
+      "dependsOn": ["^build"],
+      "tags": ["ci", "ci:cpus:4"]
+    },
+    "@run/test-bun#test": {
+      "dependsOn": ["^build"],
       "tags": ["ci"]
     }
   }
