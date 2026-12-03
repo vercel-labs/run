@@ -17,15 +17,15 @@
     },
     "@run/test-node-20#test": {
       "dependsOn": ["^build"],
-      "tags": ["ci"]
+      "tags": ["ci", "ci:cpus:4"]
     },
     "@run/test-node-22#test": {
       "dependsOn": ["^build"],
-      "tags": ["ci"]
+      "tags": ["ci", "ci:cpus:4"]
     },
     "@run/test-node-24#test": {
       "dependsOn": ["^build"],
-      "tags": ["ci"]
+      "tags": ["ci", "ci:cpus:4"]
     },
     "@run/test-bun#test": {
       "dependsOn": ["^build"],
