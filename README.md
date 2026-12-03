@@ -78,6 +78,12 @@ security scan. A local `@banned-pattern-ignore` is accepted only when it states
 a concrete safety reason and suppresses an actual finding; stale suppressions
 fail the scan.
 
+CI tasks are defined in `turbo.json`. Vercel CI runs the tasks tagged `ci`:
+lint and formatting, package type-checking, and the source and packaged-runtime
+tests. The packaged-runtime task depends on the package build, whose `dist/**`
+outputs are cached. GitHub Actions also runs these checks during the migration,
+including the Node.js version matrix and Bun compatibility tests.
+
 ## License
 
 [Apache 2.0](LICENSE)

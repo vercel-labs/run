@@ -1,9 +1,26 @@
 {
-  "$schema": "https://turborepo.com/schema.json",
+  "$schema": "https://turborepo.dev/schema.json",
+  "futureFlags": {
+    "strictTaskEntrypointSelection": true
+  },
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
       "outputs": ["dist/**"]
+    },
+    "//#check": {
+      "cache": false,
+      "tags": ["ci"]
+    },
+    "run#type-check": {
+      "tags": ["ci"]
+    },
+    "run#test:node": {
+      "tags": ["ci"]
+    },
+    "run#test:package:ci": {
+      "dependsOn": ["build"],
+      "tags": ["ci"]
     }
   }
 }
