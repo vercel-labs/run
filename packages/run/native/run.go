@@ -11,6 +11,13 @@ import (
 	"github.com/tetratelabs/wazero"
 )
 
+func encodeNamespaces(ns []string) string {
+	if len(ns) == 0 {
+		return "[]"
+	}
+	return string(encode(ns))
+}
+
 func (w *worker) run() (value string, problem *failure) {
 	// Abort on the first limit violation, guest exception or Wasm trap. Never
 	// settle discarded promises: their handlers could run during suspension.
@@ -28,34 +35,80 @@ func (w *worker) run() (value string, problem *failure) {
 			}
 		}
 	}()
-	// Use the native compiler where supported; fall back to the interpreter.
-	// Leave space for the reactor, its stack, and temporary UTF-8 buffers.
-	pages := uint32((w.Options.MemoryLimitBytes + maxFrame + (8 << 20) + 65535) >> 16)
-	config := wazero.NewRuntimeConfig().WithMemoryLimitPages(pages).WithCloseOnContextDone(true)
-	r := wazero.NewRuntimeWithConfig(w.ctx, config)
-	defer r.Close(context.Background())
-	w.init(r)
-	w.installConsole()
+
+	if w.warmed != nil && w.Options.MemoryLimitBytes == w.warmed.memLimit {
+		if !w.fastExit {
+			defer w.warmed.close()
+		}
+		*w.warmed.active = w
+		w.module = w.warmed.module
+		w.configureVM()
+	} else {
+		var config wazero.RuntimeConfig
+		if w.interpret {
+			config = wazero.NewRuntimeConfigInterpreter()
+		} else {
+			config = wazero.NewRuntimeConfig()
+		}
+		config = config.
+			WithMemoryLimitPages(memoryLimitPages(w.Options.MemoryLimitBytes)).
+			WithCloseOnContextDone(true).
+			WithDebugInfoEnabled(false)
+		if w.warmed != nil {
+			// Reuse the already-loaded in-memory compilation cache; close only
+			// the default-sized runtime instance.
+			_ = w.warmed.runtime.Close(context.Background())
+			w.warmed.runtime = nil
+			config = config.WithCompilationCache(w.warmed.cache)
+			if !w.fastExit {
+				defer w.warmed.close()
+			}
+		} else if w.cacheDir != "" && !w.interpret {
+			if cache, err := wazero.NewCompilationCacheWithDir(w.cacheDir); err == nil {
+				if !w.fastExit {
+					defer cache.Close(context.Background())
+				}
+				config = config.WithCompilationCache(cache)
+			}
+		}
+		r := wazero.NewRuntimeWithConfig(w.ctx, config)
+		if !w.fastExit {
+			defer r.Close(context.Background())
+		}
+		w.init(r)
+	}
+
 	det := w.handle("qjs_new_object")
 	w.set(det, "dateNowMs", w.number(w.Determinism.DateNowMs))
 	w.set(det, "randomSeed", w.str(w.Determinism.RandomSeed))
-	setup := w.checked(w.eval(w.SetupSource, "run-setup.js", 0), false)
 	async, sync := w.function(asyncName), w.function(syncName)
-	handles := w.checked(w.invoke(setup, async, sync, det), false)
+	hostNs := w.str(encodeNamespaces(w.HostFunctionNamespaces))
+	syncNs := w.str(encodeNamespaces(w.SyncHostFunctionNamespaces))
+	configure := w.checked(w.get(w.global, "__runSnapshotConfigure"), false)
+	handles := w.checked(w.invoke(configure, async, sync, det, hostNs, syncNs), false)
 	w.reset = w.get(handles, "resetDateNow")
 	w.register = w.get(handles, "registerTrustedError")
 	w.trusted = w.get(handles, "getTrustedErrorCode")
 	w.serialize = w.get(handles, "serializeJsonPayload")
-	for _, h := range []uint64{setup, handles, async, sync, det} {
+	w.formatter = w.get(handles, "formatConsole")
+	w.errorSerializer = w.get(handles, "serializeError")
+	for _, h := range []uint64{configure, handles, async, sync, det, hostNs, syncNs} {
 		w.drop(h)
 	}
+
+	// Install Linux seccomp-bpf allowlist (with W^X) and rlimits after AOT code
+	// is mapped and before executing any untrusted guest source.
+	if w.sandboxed {
+		if err := hardenProcess(); err != nil {
+			panic(fail("RUN_ERROR", "Sandbox hardening failed.", nil))
+		}
+	}
+
 	w.send("started", nil)
 	w.resume()
-	defer func() {
-		if w.timer != nil {
-			w.timer.Stop()
-		}
-	}()
+	// Stop CPU accounting before deferred runtime teardown on both normal
+	// return and panic unwind so r.Close() is never charged to guest CPU time.
+	defer w.stopGuestAccounting(false)
 	var promise uint64
 	if w.SourceType == "module" {
 		promise = w.checked(w.eval(w.WrappedSource, "<entry>", 1), true)
@@ -72,6 +125,7 @@ func (w *worker) run() (value string, problem *failure) {
 	if n := w.Options.MaxResultBytes; len(value) > n {
 		panic(fail("RUN_SERIALIZATION_ERROR", fmt.Sprintf("JavaScript runtime result exceeds the %d byte size limit.", n), fields{"bytes": len(value), "maxBytes": n}))
 	}
+	w.stopGuestAccounting(true)
 	return value, nil
 }
 
@@ -125,15 +179,14 @@ func (w *worker) dump(h uint64, user bool) (problem *failure) {
 			trusted = w.text(code, 256)
 		}
 	}
-	serializer := w.eval(w.ErrorSource, "run-error.js", 0)
-	if w.exception(serializer) {
+	if w.errorSerializer == 0 {
 		return
 	}
 	flag := w.handle("qjs_get_false")
 	if w.call("qjs_is_error", h) != 0 {
 		flag = w.handle("qjs_get_true")
 	}
-	serialized := w.invoke(serializer, h, flag)
+	serialized := w.invoke(w.errorSerializer, h, flag)
 	if w.call("qjs_is_string", serialized) == 0 {
 		return
 	}
@@ -170,24 +223,8 @@ func (w *worker) dump(h uint64, user bool) (problem *failure) {
 	return &failure{Name: name, Message: message, Code: code, Stack: stack, Details: details}
 }
 
-const formatSource = `(value, maxChars) => {
- let rendered;
- try { rendered = typeof value === 'string' ? value : JSON.stringify(value); } catch {}
- return String(rendered === undefined ? value : rendered).slice(0, maxChars)
- .replace(/[\u0000-\u001f\u007f-\u009f]/gu, c => c === '\t' ? '\t' : '\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'));
-}`
-
-func (w *worker) installConsole() {
-	w.formatter = w.checked(w.eval(formatSource, "run-console.js", 0), false)
-	console := w.handle("qjs_new_object")
-	for _, name := range []string{"log", "info", "debug", "error"} {
-		w.set(console, name, w.function("console."+name))
-	}
-	w.set(w.global, "console", console)
-}
-
 func (w *worker) console(callback string, argc, argv uint32) {
-	if w.consoleBudget == 0 {
+	if w.consoleBudget == 0 || w.formatter == 0 {
 		return
 	}
 	chars := w.number(int64(max(1, w.consoleBudget/max(1, int(argc)))))

@@ -5,6 +5,7 @@ import {
   getRuntimeDiagnostics,
   setRuntimeWorkerFactoryForTest,
 } from './manager.js';
+import { setMaxWorkers } from './max-workers.js';
 import { createRuntimeWorker } from './process-worker.js';
 
 it.each([String.raw`'\u0001'.repeat(70_000)`, "'é'.repeat(513)"])(
@@ -70,36 +71,41 @@ it('rejects a bridge response for another invocation and recovers', async () => 
 });
 
 it('routes out-of-order responses to the correct invocation and request', async () => {
-  const first = createPromiseWithResolvers<string>();
-  const second = createPromiseWithResolvers<string>();
-  const started = createPromiseWithResolvers<null>();
-  const echo = vi.fn((name: string) => {
-    if (name === 'first') {
-      return first.promise;
-    }
-    started.resolve(null);
-    return second.promise;
-  });
-  const source = `return await Promise.all([tools.echo('first'), tools.echo('second')]);`;
-  const pending = run({ hostFunctions: { tools: { echo } }, source });
+  setMaxWorkers(2);
   try {
-    await started.promise;
-    second.resolve('B');
-    await expect(
-      run({
-        hostFunctions: { tools: { echo: (name: string) => name } },
-        source,
-      }),
-    ).resolves.toEqual({ status: 'completed', value: ['first', 'second'] });
+    const first = createPromiseWithResolvers<string>();
+    const second = createPromiseWithResolvers<string>();
+    const started = createPromiseWithResolvers<null>();
+    const echo = vi.fn((name: string) => {
+      if (name === 'first') {
+        return first.promise;
+      }
+      started.resolve(null);
+      return second.promise;
+    });
+    const source = `return await Promise.all([tools.echo('first'), tools.echo('second')]);`;
+    const pending = run({ hostFunctions: { tools: { echo } }, source });
+    try {
+      await started.promise;
+      second.resolve('B');
+      await expect(
+        run({
+          hostFunctions: { tools: { echo: (name: string) => name } },
+          source,
+        }),
+      ).resolves.toEqual({ status: 'completed', value: ['first', 'second'] });
+    } finally {
+      first.resolve('A');
+      second.resolve('B');
+    }
+    await expect(pending).resolves.toEqual({
+      status: 'completed',
+      value: ['A', 'B'],
+    });
+    expect(echo).toHaveBeenCalledTimes(2);
   } finally {
-    first.resolve('A');
-    second.resolve('B');
+    setMaxWorkers(undefined);
   }
-  await expect(pending).resolves.toEqual({
-    status: 'completed',
-    value: ['A', 'B'],
-  });
-  expect(echo).toHaveBeenCalledTimes(2);
 });
 
 it('discards cancelled guest work and isolates late responses from the next process', async () => {

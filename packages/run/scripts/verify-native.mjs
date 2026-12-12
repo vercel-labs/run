@@ -1,9 +1,19 @@
+import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
-import { accessSync, constants, readdirSync, readFileSync } from 'node:fs';
+import {
+  accessSync,
+  constants,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { generateSnapshot } from './build-native.mjs';
 import { buildGuestSerdeSource } from './build-runtime-sources.mjs';
 import { goToolchain } from './go-toolchain.mjs';
-import { root, targets, wasm } from './native-targets.mjs';
+import { nativeSourceDigest, root, targets } from './native-targets.mjs';
 
 if (
   readdirSync(join(root, 'dist/runtime')).some(file =>
@@ -20,10 +30,26 @@ if (
   throw new Error('Missing or stale guest serde bundle.');
 }
 const go = goToolchain();
+const tempDir = mkdtempSync(join(tmpdir(), 'run-verify-snapshot-'));
+let expectedSnapshot;
+try {
+  const snapshotPath = join(tempDir, 'quickjs-snapshot.wasm');
+  await generateSnapshot(go, snapshotPath);
+  expectedSnapshot = readFileSync(snapshotPath);
+} finally {
+  rmSync(tempDir, { force: true, recursive: true });
+}
+const expectedDigest = Buffer.from(
+  `run-native-source-digest:${nativeSourceDigest()}`,
+);
 for (const { goos, goarch, output } of targets) {
   accessSync(output, constants.X_OK);
-  if (!readFileSync(output).includes(wasm)) {
-    throw new Error(`Missing embedded QuickJS WASM in ${output}.`);
+  const binary = readFileSync(output);
+  if (!binary.includes(expectedSnapshot)) {
+    throw new Error(`Missing or stale QuickJS snapshot WASM in ${output}.`);
+  }
+  if (!binary.includes(expectedDigest)) {
+    throw new Error(`Stale Go source digest in ${output}. Run a clean build.`);
   }
   const metadata = execFileSync(go, ['version', '-m', output], {
     encoding: 'utf8',

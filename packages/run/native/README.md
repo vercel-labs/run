@@ -43,5 +43,6 @@ From `packages/run`, install the locked dependencies and run `pnpm build`,
 The build copies the pinned reactor to this directory before Go compilation.
 Run `go test -race ./...` and `go vet ./...` here on a supported race-detector
 host. Use `node scripts/benchmark.mjs` from the package directory to compare
-against the previous worker budgets. A warm parent still starts a new process
-and compiles Wasm for every call.
+against the previous worker budgets. Every invocation still runs in a one-shot
+process that exits after one job; a warm parent may hand the job to a pristine
+pre-warmed standby process backed by a read-only AOT compilation cache.

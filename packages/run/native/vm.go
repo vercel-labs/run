@@ -11,22 +11,135 @@ import (
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 )
 
-//go:embed quickjs.wasm
+//go:embed quickjs-snapshot.wasm
 var quickJS []byte
+
+const defaultMemoryLimitBytes = 64 << 20
 
 // QuickJS-WASI handles and wasm_malloc addresses are wasm32 pointers. The
 // one-shot module owns all long-lived handles. Free per-call temporaries so
 // that loops over host functions do not exhaust the configured memory limit.
 type vm struct {
-	module                                                            api.Module
-	context                                                           context.Context
-	global, undefined, reset, register, trusted, serialize, formatter uint64
+	module                                                                             api.Module
+	context                                                                            context.Context
+	global, undefined, reset, register, trusted, serialize, formatter, errorSerializer uint64
+}
+
+// prewarmed holds a pristine, never-used Wasm instance and compilation cache
+// prepared before the single run frame arrives on stdin.
+type prewarmed struct {
+	cache    wazero.CompilationCache
+	runtime  wazero.Runtime
+	module   api.Module
+	memLimit int
+	active   **worker
+}
+
+func (p *prewarmed) close() {
+	if p == nil {
+		return
+	}
+	if p.runtime != nil {
+		_ = p.runtime.Close(context.Background())
+		p.runtime = nil
+	}
+	if p.cache != nil {
+		_ = p.cache.Close(context.Background())
+		p.cache = nil
+	}
+}
+
+func memoryLimitPages(memoryLimitBytes int) uint32 {
+	// Leave space for the reactor, its stack, and temporary UTF-8 buffers.
+	return uint32((memoryLimitBytes + maxFrame + (8 << 20) + 65535) >> 16)
+}
+
+func instantiatePrewarmed(ctx context.Context, cache wazero.CompilationCache) (*prewarmed, error) {
+	var active *worker
+	cfg := wazero.NewRuntimeConfig().
+		WithMemoryLimitPages(memoryLimitPages(defaultMemoryLimitBytes)).
+		WithCloseOnContextDone(true).
+		WithDebugInfoEnabled(false)
+	if cache != nil {
+		cfg = cfg.WithCompilationCache(cache)
+	}
+	r := wazero.NewRuntimeWithConfig(ctx, cfg)
+	ok := false
+	defer func() {
+		if !ok {
+			_ = r.Close(ctx)
+		}
+	}()
+	if _, err := wasi_snapshot_preview1.Instantiate(ctx, r); err != nil {
+		return nil, err
+	}
+	if _, err := r.NewHostModuleBuilder("env").
+		NewFunctionBuilder().WithFunc(func(uint32, uint32) uint32 { return 0 }).Export("host_get_timezone_offset").
+		NewFunctionBuilder().WithFunc(func() uint32 { active.check(); return 0 }).Export("host_interrupt").
+		NewFunctionBuilder().WithFunc(func(uint32, uint32, uint32) {}).Export("host_promise_rejection").
+		NewFunctionBuilder().WithFunc(func(base, name uint32) uint32 { return active.normalize(base, name) }).Export("host_module_normalize").
+		NewFunctionBuilder().WithFunc(func(name, outLen uint32) uint32 { return active.load(name, outLen) }).Export("host_module_load").
+		NewFunctionBuilder().WithFunc(func(p, n, thisArg, argc, argv uint32) uint32 { return active.hostCall(p, n, thisArg, argc, argv) }).Export("host_call").
+		Instantiate(ctx); err != nil {
+		return nil, err
+	}
+	compiled, err := r.CompileModule(ctx, quickJS)
+	if err != nil {
+		return nil, err
+	}
+	mod, err := r.InstantiateModule(ctx, compiled, wazero.NewModuleConfig().WithStartFunctions())
+	if err != nil {
+		return nil, err
+	}
+	ok = true
+	return &prewarmed{
+		cache:    cache,
+		runtime:  r,
+		module:   mod,
+		memLimit: defaultMemoryLimitBytes,
+		active:   &active,
+	}, nil
+}
+
+func prewarmRuntime(cacheDir string) (*prewarmed, error) {
+	ctx := context.Background()
+	cache, err := wazero.NewCompilationCacheWithDir(cacheDir)
+	if err == nil {
+		p, compileErr := instantiatePrewarmed(ctx, cache)
+		if compileErr == nil {
+			return p, nil
+		}
+		_ = cache.Close(ctx)
+	}
+	// If the read-only AOT cache missed or was incompatible (for example after
+	// a CPU feature change or deleted entry, causing wazero fileCache.Add to
+	// fail with EROFS), fall back to an in-memory compilation cache rather than
+	// bricking the invocation.
+	memCache := wazero.NewCompilationCache()
+	p, err := instantiatePrewarmed(ctx, memCache)
+	if err != nil {
+		_ = memCache.Close(ctx)
+		return nil, err
+	}
+	return p, nil
 }
 
 func must(err error) {
 	if err != nil {
 		panic(err)
 	}
+}
+
+func (w *worker) configureVM() {
+	w.context = w.ctx
+	w.call("qjs_set_memory_limit", uint64(w.Options.MemoryLimitBytes))
+	w.call("qjs_set_max_stack_size", uint64(min(512<<10, w.Options.MaxStackSizeBytes)))
+	w.call("qjs_set_interrupt_handler", 1)
+	if w.ModuleLoader {
+		w.call("qjs_set_module_loader", 1)
+	}
+	w.global = w.handle("qjs_get_global")
+	w.undefined = w.handle("qjs_get_undefined")
 }
 
 func (w *worker) init(r wazero.Runtime) {
@@ -44,20 +157,10 @@ func (w *worker) init(r wazero.Runtime) {
 	compiled, err := r.CompileModule(ctx, quickJS)
 	must(err)
 	// No inherited environment, descriptors, arguments or filesystem access.
-	w.module, err = r.InstantiateModule(ctx, compiled, wazero.NewModuleConfig().WithStartFunctions("_initialize"))
+	// The embedded module is pre-initialized via snapshot: skip _initialize and qjs_init.
+	w.module, err = r.InstantiateModule(ctx, compiled, wazero.NewModuleConfig().WithStartFunctions())
 	must(err)
-	w.context = ctx
-	if w.call("qjs_init") != 0 {
-		panic("QuickJS initialization failed")
-	}
-	w.call("qjs_set_memory_limit", uint64(w.Options.MemoryLimitBytes))
-	w.call("qjs_set_max_stack_size", uint64(min(512<<10, w.Options.MaxStackSizeBytes)))
-	w.call("qjs_set_interrupt_handler", 1)
-	if w.ModuleLoader {
-		w.call("qjs_set_module_loader", 1)
-	}
-	w.global = w.handle("qjs_get_global")
-	w.undefined = w.handle("qjs_get_undefined")
+	w.configureVM()
 }
 
 // Traps unwind to run(), never to a host-visible stack trace. Re-entering the
@@ -116,16 +219,29 @@ func (v *vm) cstring(p uint32) string {
 	return string(b[:n])
 }
 
-func (v *vm) text(h uint64, maxBytes uint32) string {
+// Check the guest UTF-8 byte length before copying into Go memory so oversized
+// host-call arguments cannot trigger unbounded host allocations.
+func (v *vm) textBounded(h uint64, maxBytes uint32) (string, bool) {
 	size := v.handle("wasm_malloc", 4)
 	defer v.free(size)
 	p := v.handle("qjs_get_string_len", h, size)
 	defer v.call("qjs_free_cstring", p)
 	n, ok := v.module.Memory().ReadUint32Le(uint32(size))
-	if !ok || n > maxBytes {
+	if !ok {
+		panic("out of bounds")
+	}
+	if n > maxBytes {
+		return "", false
+	}
+	return string(v.read(uint32(p), n)), true
+}
+
+func (v *vm) text(h uint64, maxBytes uint32) string {
+	s, ok := v.textBounded(h, maxBytes)
+	if !ok {
 		panic("string exceeds limit")
 	}
-	return string(v.read(uint32(p), n))
+	return s
 }
 
 func (v *vm) str(s string) uint64 {
@@ -178,11 +294,14 @@ func (v *vm) eval(source, file string, flags uint64) uint64 {
 }
 
 func (v *vm) invoke(fn uint64, args ...uint64) uint64 {
-	p := v.handle("wasm_malloc", uint64(len(args)*4))
-	defer v.free(p)
-	for i, h := range args {
-		if !v.module.Memory().WriteUint32Le(uint32(p)+uint32(4*i), uint32(h)) {
-			panic("out of bounds")
+	var p uint64
+	if len(args) > 0 {
+		p = v.handle("wasm_malloc", uint64(len(args)*4))
+		defer v.free(p)
+		for i, h := range args {
+			if !v.module.Memory().WriteUint32Le(uint32(p)+uint32(4*i), uint32(h)) {
+				panic("out of bounds")
+			}
 		}
 	}
 	return v.handle("qjs_call", fn, v.undefined, uint64(len(args)), p)

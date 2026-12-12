@@ -9,17 +9,25 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/tetratelabs/wazero"
 )
 
 const maxFrame = 64 << 20
 
+// Set via -ldflags "-X main.sourceDigest=<sha256>" during build-native.mjs so
+// verify-native.mjs can verify Go sources are not stale before prepack.
+var sourceDigest = "dev"
+
 type fields map[string]any
 type runMessage struct {
 	Type, InvocationID, SourceType, BridgeRequestAccounting string
-	SetupSource, WrappedSource, ErrorSource                 string
+	WrappedSource                                           string
+	HostFunctionNamespaces, SyncHostFunctionNamespaces      []string
 	Determinism                                             struct {
 		DateNowMs  int64
 		RandomSeed string
@@ -30,6 +38,13 @@ type runMessage struct {
 		MaxBridgeRequests, MaxConsoleOutputBytes, MaxHostFunctionInputBytes int
 		MemoryLimitBytes, MaxStackSizeBytes, MaxResultBytes                 int
 	}
+}
+
+type serveConfig struct {
+	cacheDir  string
+	interpret bool
+	sandboxed bool
+	fastExit  bool
 }
 
 type response struct {
@@ -91,14 +106,18 @@ func encode(value any) []byte {
 	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
 }
 
-// Include the envelope and escaping of the nested JSON string in the limit.
-// Large values can exceed the wire budget even when maxResultBytes permits
-// them. Preflight before allocating the expanded frame (up to 6x the input).
-func (w *worker) resultFits(value string) bool {
-	if len(value) < (maxFrame-4096)/6 {
+// Preflight whether a nested JSON string plus its outer envelope fits within
+// maxFrame after Go's encoding/json escaping (up to 6x input size).
+// Go 1.24's encoding/json uses 2-byte escapes for ", \, \n, \r, \t, \b, \f
+// and 6-byte \u00xx escapes for all other control bytes (< 32).
+func stringFitsFrame(envelopeBytes int, value string) bool {
+	if envelopeBytes > maxFrame {
+		return false
+	}
+	if len(value) < (maxFrame-envelopeBytes-1024)/6 {
 		return true
-	} // invocationId <= 512 bytes
-	remaining := maxFrame - len(encode(fields{"type": "result", "invocationId": w.InvocationID, "success": true, "valueJson": ""})) - len(value)
+	}
+	remaining := maxFrame - envelopeBytes - len(value)
 	for i := 0; i < len(value) && remaining >= 0; {
 		c := value[i]
 		switch {
@@ -120,7 +139,39 @@ func (w *worker) resultFits(value string) bool {
 	return remaining >= 0
 }
 
-func (w *worker) send(kind string, msg fields) {
+func (w *worker) resultFits(value string) bool {
+	envelope := len(encode(fields{"type": "result", "invocationId": w.InvocationID, "success": true, "valueJson": ""}))
+	return stringFitsFrame(envelope, value)
+}
+
+func (w *worker) syncRequestFits(kind int, name, payload string) bool {
+	envelope := len(encode(fields{
+		"type":         "sync-request",
+		"invocationId": w.InvocationID,
+		"sequence":     w.sequence + 1,
+		"requestIndex": w.requests + 1,
+		"kind":         kind,
+		"name":         name,
+		"payload":      "",
+	}))
+	return stringFitsFrame(envelope, payload)
+}
+
+func (w *worker) hostRequestFits(name, input string) bool {
+	nextRequest := w.requests + 1
+	id := fmt.Sprintf("%s:bridge-%d", w.InvocationID, nextRequest-w.sequence)
+	envelope := len(encode(fields{
+		"type":             "host-function-request",
+		"invocationId":     w.InvocationID,
+		"hostFunctionName": name,
+		"inputJson":        "",
+		"requestId":        id,
+		"requestIndex":     nextRequest,
+	}))
+	return stringFitsFrame(envelope, input)
+}
+
+func (w *worker) sendFrame(kind string, msg fields) error {
 	if kind == "result" && msg["success"] == true && !w.resultFits(msg["valueJson"].(string)) {
 		msg = fields{"success": false, "error": fail("RUN_SERIALIZATION_ERROR", fmt.Sprintf("Encoded result exceeds the %d byte frame limit.", maxFrame), fields{"maxBytes": maxFrame})}
 	}
@@ -131,12 +182,29 @@ func (w *worker) send(kind string, msg fields) {
 	msg["invocationId"] = w.InvocationID
 	b := encode(msg)
 	if len(b) > maxFrame {
-		panic(protocol())
+		return errProtocol
+	}
+	// Pause guest CPU accounting around blocking pipe writes so parent stdout
+	// backpressure is not charged as guest CPU time (wall deadline still applies).
+	paused := !w.started.IsZero()
+	if paused {
+		w.pause()
+		defer w.resume()
 	}
 	if err := binary.Write(w.out, binary.BigEndian, uint32(len(b))); err != nil {
-		panic(err)
+		return err
 	}
 	if _, err := w.out.Write(b); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (w *worker) send(kind string, msg fields) {
+	if err := w.sendFrame(kind, msg); err != nil {
+		if errors.Is(err, errProtocol) {
+			panic(protocol())
+		}
 		panic(err)
 	}
 }
@@ -181,9 +249,57 @@ var errProtocol = errors.New("protocol")
 var errCPU = errors.New("cpu")
 var errQueue = errors.New("response queue limit")
 
-func serve(r io.Reader, out io.Writer) error {
+func precompile(cacheDir string) error {
+	// Reduce GC pauses during one-shot SSA compilation; restore for tests.
+	prevGC := debug.SetGCPercent(800)
+	defer debug.SetGCPercent(prevGC)
+	ctx := context.Background()
+	cache, err := wazero.NewCompilationCacheWithDir(cacheDir)
+	if err != nil {
+		return err
+	}
+	defer cache.Close(ctx)
+	// Must match runtime config (WithCloseOnContextDone(true) emits loop
+	// termination checks; WithDebugInfoEnabled(false) omits unused source maps).
+	r := wazero.NewRuntimeWithConfig(
+		ctx,
+		wazero.NewRuntimeConfig().
+			WithCompilationCache(cache).
+			WithCloseOnContextDone(true).
+			WithDebugInfoEnabled(false),
+	)
+	defer r.Close(ctx)
+	compiled, err := r.CompileModule(ctx, quickJS)
+	if err != nil {
+		return err
+	}
+	return compiled.Close(ctx)
+}
+
+func serve(r io.Reader, out io.Writer, cfg serveConfig) error {
+	// Pre-load the AOT cache and instantiate the pristine Wizer snapshot while
+	// waiting for the single run frame (enables zero-overhead standby processes).
+	var warmed *prewarmed
+	if cfg.cacheDir != "" && !cfg.interpret {
+		var err error
+		warmed, err = prewarmRuntime(cfg.cacheDir)
+		if err != nil {
+			return err
+		}
+		if !cfg.fastExit {
+			defer func() {
+				if warmed != nil {
+					warmed.close()
+				}
+			}()
+		}
+	}
+
 	var m runMessage
 	if err := frame(r, &m); err != nil {
+		if warmed != nil {
+			warmed.close()
+		}
 		return err
 	}
 	o := m.Options
@@ -206,9 +322,20 @@ func serve(r io.Reader, out io.Writer) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	w := &worker{
-		runMessage: m, out: out, wake: make(chan struct{}, 1), ctx: ctx, cancel: cancel,
-		pending: make(map[string]deferred), consoleBudget: o.MaxConsoleOutputBytes,
+		runMessage:    m,
+		out:           out,
+		cacheDir:      cfg.cacheDir,
+		interpret:     cfg.interpret,
+		sandboxed:     cfg.sandboxed,
+		fastExit:      cfg.fastExit,
+		warmed:        warmed,
+		wake:          make(chan struct{}, 1),
+		ctx:           ctx,
+		cancel:        cancel,
+		pending:       make(map[string]deferred),
+		consoleBudget: o.MaxConsoleOutputBytes,
 	}
+	warmed = nil
 	go w.readResponses(r, cancel)
 	value, problem := w.run()
 	if problem != nil {
@@ -221,27 +348,68 @@ func serve(r io.Reader, out io.Writer) error {
 			problem.Name = "Error"
 			problem.Message = "Guest error could not be serialized within limits."
 		}
-		w.send("result", fields{"success": false, "error": problem})
+		if err := w.sendFrame("result", fields{"success": false, "error": problem}); err != nil {
+			return err
+		}
 	} else {
-		w.send("result", fields{"success": true, "valueJson": value})
+		if err := w.sendFrame("result", fields{"success": true, "valueJson": value}); err != nil {
+			return err
+		}
 	}
-	w.send("ready", nil)
-	return nil
+	return w.sendFrame("ready", nil)
 }
 
 func main() {
-	if err := serve(os.Stdin, os.Stdout); err != nil {
+	cfg := serveConfig{sandboxed: true, fastExit: true}
+	args := os.Args[1:]
+	switch len(args) {
+	case 0:
+	case 1:
+		switch args[0] {
+		case "--interpret":
+			cfg.interpret = true
+		case "--source-digest":
+			fmt.Println(sourceDigest)
+			return
+		default:
+			os.Exit(2)
+		}
+	case 2:
+		switch args[0] {
+		case "--precompile":
+			if err := precompile(args[1]); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		case "--cache":
+			cfg.cacheDir = args[1]
+		default:
+			os.Exit(2)
+		}
+	default:
+		os.Exit(2)
+	}
+	// Reduce GC overhead for short-lived one-shot invocations.
+	debug.SetGCPercent(400)
+	if err := serve(os.Stdin, os.Stdout, cfg); err != nil {
 		os.Exit(1)
 	}
+	os.Exit(0)
 }
 
 type worker struct {
 	runMessage
 	vm
-	ctx    context.Context
-	cancel context.CancelCauseFunc
-	timer  *time.Timer
-	out    io.Writer
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
+	timer     *time.Timer
+	out       io.Writer
+	cacheDir  string
+	interpret bool
+	sandboxed bool
+	fastExit  bool
+	warmed    *prewarmed
 
 	// Reading stdin must never wait for guest progress: EOF or cancellation
 	// can arrive behind a response while the guest is spinning. Only the
@@ -283,11 +451,28 @@ func (w *worker) pause() {
 	w.started = time.Time{}
 }
 
+// Stop CPU accounting once guest execution ends (on both success and unwind)
+// so Wasm runtime teardown is not charged against guest CPU time.
+func (w *worker) stopGuestAccounting(checkLimit bool) {
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+	if !w.started.IsZero() {
+		if checkLimit {
+			w.check()
+		}
+		w.elapsed += time.Since(w.started)
+		w.started = time.Time{}
+	}
+}
+
 func (w *worker) limit() *failure {
 	if w.fatal != nil {
 		return w.fatal
 	}
-	switch context.Cause(w.ctx) {
+	cause := context.Cause(w.ctx)
+	switch cause {
 	case errQueue:
 		return fail("RUN_BRIDGE_LIMIT", fmt.Sprintf("Queued bridge responses exceed the %d byte limit.", maxFrame), fields{"maxBytes": maxFrame})
 	case errProtocol:
@@ -295,16 +480,16 @@ func (w *worker) limit() *failure {
 	case context.Canceled:
 		return fail("RUN_ABORTED", "Worker execution cancelled by host", nil)
 	}
-	deadline, _ := w.ctx.Deadline()
+	deadline, hasDeadline := w.ctx.Deadline()
 	now := time.Now()
-	if !w.started.IsZero() || context.Cause(w.ctx) == errCPU {
+	if !w.started.IsZero() || cause == errCPU {
 		cpu := w.Options.CPUTimeoutMs
 		expires := w.started.Add(time.Duration(cpu)*time.Millisecond - w.elapsed)
-		if context.Cause(w.ctx) == errCPU || (now.After(expires) && expires.Before(deadline)) {
+		if cause == errCPU || (now.After(expires) && (!hasDeadline || expires.Before(deadline))) {
 			return fail("RUN_CPU_TIMEOUT", fmt.Sprintf("JavaScript runtime exceeded its CPU time limit of %dms.", cpu), fields{"cpuTimeoutMs": cpu})
 		}
 	}
-	if now.After(deadline) {
+	if (hasDeadline && now.After(deadline)) || errors.Is(cause, context.DeadlineExceeded) {
 		ms := w.Options.TimeoutMs
 		return fail("RUN_TIMEOUT", fmt.Sprintf("JavaScript runtime execution timed out after %dms.", ms), fields{"timeoutMs": ms})
 	}

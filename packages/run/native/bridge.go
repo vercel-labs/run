@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"strings"
 )
 
@@ -70,6 +69,9 @@ func (w *worker) moduleRequest(kind int, outLen uint32, args ...string) uint32 {
 	if problem := w.invalid("Synchronous bridge request", args[0], payload); problem != "" {
 		return w.throw(problem)
 	}
+	if !w.syncRequestFits(kind, args[0], payload) {
+		return w.throw(fmt.Sprintf("Synchronous bridge request arguments exceed the %d byte frame limit.", maxFrame))
+	}
 	m := w.syncRequest(kind, args[0], payload)
 	if !*m.Success {
 		if code := m.Error.Code; code != "" && code != "RUN_HOST_BRIDGE_ERROR" {
@@ -112,12 +114,22 @@ func (w *worker) hostCall(p, n, _, argc, argv uint32) uint32 {
 	if !(callback == asyncName && argc == 2 || callback == syncName && argc == 3) {
 		return w.throw("Invalid host callback")
 	}
-	name := w.text(w.ptr(argv), math.MaxUint32)
-	input := w.text(w.ptr(argv+4), math.MaxUint32)
+	name, ok := w.textBounded(w.ptr(argv), 1024)
+	if !ok {
+		return w.throw("Host function name exceeds 1024 bytes.")
+	}
+	maxInput := w.Options.MaxHostFunctionInputBytes
+	input, ok := w.textBounded(w.ptr(argv+4), uint32(maxInput))
+	if !ok {
+		return w.throw(fmt.Sprintf("Host function arguments exceed the %d byte size limit.", maxInput))
+	}
 	if problem := w.invalid("Host function", name, input); problem != "" {
 		return w.throw(problem)
 	}
 	if callback == syncName {
+		if !w.syncRequestFits(hostFunction, name, input) {
+			return w.throw(fmt.Sprintf("Host function arguments exceed the %d byte frame limit.", maxFrame))
+		}
 		m := w.syncRequest(hostFunction, name, input)
 		w.resetTime(m.DateNowMs)
 		var value string
@@ -128,6 +140,9 @@ func (w *worker) hostCall(p, n, _, argc, argv uint32) uint32 {
 		}
 		w.set(w.ptr(argv+8), "value", w.str(value))
 		return uint32(w.handle("qjs_get_undefined"))
+	}
+	if !w.hostRequestFits(name, input) {
+		return w.throw(fmt.Sprintf("Host function arguments exceed the %d byte frame limit.", maxFrame))
 	}
 	out := w.handle("wasm_malloc", 8)
 	defer w.free(out)
@@ -146,7 +161,8 @@ func (w *worker) hostCall(p, n, _, argc, argv uint32) uint32 {
 func (w *worker) settle(m response) {
 	d, ok := w.pending[m.RequestID]
 	if !ok {
-		return
+		w.fatal = protocol()
+		panic(w.fatal)
 	}
 	delete(w.pending, m.RequestID)
 	defer w.drop(d.resolve)

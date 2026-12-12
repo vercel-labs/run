@@ -1,7 +1,10 @@
 import { AsyncResource } from 'node:async_hooks';
 import { Buffer } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
-import { createRuntimeWorker } from './process-worker.js';
+import {
+  createRuntimeWorker,
+  getStandbyWorkerCount,
+} from './process-worker.js';
 import type { RuntimeWorker as Worker } from './process-worker.js';
 import { normalizeUserSourceStack } from './source-stack.js';
 import {
@@ -155,12 +158,14 @@ export function getRuntimeDiagnostics(): {
   activeInvocations: number;
   idleWorkers: number;
   destroyedIdleWorkers: number;
+  standbyWorkers: number;
   terminatingWorkers: number;
 } {
   return {
     activeInvocations,
     destroyedIdleWorkers: 0,
     idleWorkers: 0,
+    standbyWorkers: getStandbyWorkerCount(),
     terminatingWorkers,
   };
 }

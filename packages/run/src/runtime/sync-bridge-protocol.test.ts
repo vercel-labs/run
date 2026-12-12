@@ -1,6 +1,11 @@
 import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
-import { encodeFrame, FrameReader, launchCommand } from './process-worker.js';
+import {
+  buildLinuxOuterSeccompFilter,
+  encodeFrame,
+  FrameReader,
+  launchCommand,
+} from './process-worker.js';
 import { assertWorkerToMainMessage } from './protocol-validation.js';
 
 const request = {
@@ -69,6 +74,14 @@ describe('standalone process transport', () => {
     expect(launchCommand('linux', '/path/runner')).toMatchObject({
       args: expect.arrayContaining([
         '--unshare-all',
+        '--uid',
+        '65534',
+        '--gid',
+        '65534',
+        '--hostname',
+        'sandbox',
+        '--chdir',
+        '/',
         '--clearenv',
         '--remount-ro',
         '--disable-userns',
@@ -79,6 +92,47 @@ describe('standalone process transport', () => {
     expect(
       launchCommand('win32', String.raw`C:\Program Files\run.exe`),
     ).toEqual({ args: [], command: String.raw`C:\Program Files\run.exe` });
+    expect(
+      launchCommand('linux', '/path/runner', {
+        cacheDir: '/tmp/aot',
+        mode: 'run',
+        seccompFd: 3,
+      }),
+    ).toMatchObject({
+      args: expect.arrayContaining([
+        '--ro-bind',
+        '/tmp/aot',
+        '/cache',
+        '--seccomp',
+        '3',
+        '--cache',
+      ]),
+      command: '/usr/bin/bwrap',
+    });
+    const precompile = launchCommand('linux', '/path/runner', {
+      cacheDir: '/tmp/aot',
+      mode: 'precompile',
+    });
+    expect(precompile.args.indexOf('--bind')).toBeGreaterThan(-1);
+    expect(precompile.args.indexOf('--bind')).toBeLessThan(
+      precompile.args.indexOf('--remount-ro'),
+    );
+    expect(precompile.args).toContain('--precompile');
+    expect(
+      launchCommand('linux', '/path/runner', { mode: 'interpret' }).args,
+    ).toContain('--interpret');
+    expect(
+      launchCommand('darwin', '/path/runner', {
+        cacheDir: '/tmp/aot',
+        mode: 'run',
+      }),
+    ).toEqual({ args: ['--cache', '/tmp/aot'], command: '/path/runner' });
+    expect(
+      launchCommand('darwin', '/path/runner', { mode: 'interpret' }),
+    ).toEqual({ args: ['--interpret'], command: '/path/runner' });
+    expect(buildLinuxOuterSeccompFilter('x64')?.length).toBeGreaterThan(32);
+    expect(buildLinuxOuterSeccompFilter('arm64')?.length).toBeGreaterThan(32);
+    expect(buildLinuxOuterSeccompFilter('unknown')).toBeUndefined();
     expect(() => launchCommand('unknown', 'runner')).toThrow();
   });
 });
