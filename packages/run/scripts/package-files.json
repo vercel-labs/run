@@ -50,6 +50,8 @@
   "dist/runtime/guest-serde-source.js",
   "dist/runtime/guest-sources.js",
   "dist/runtime/guest-sources.js.map",
+  "dist/runtime/invocation-sentinel.js",
+  "dist/runtime/invocation-sentinel.js.map",
   "dist/runtime/manager.js",
   "dist/runtime/manager.js.map",
   "dist/runtime/max-workers.js",
