@@ -49,7 +49,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6
         with:
-          go-version-file: packages/run/native/go.mod
+          go-version: '1.25'
           cache-dependency-path: packages/run/native/go.sum
 
       - name: Install dependencies

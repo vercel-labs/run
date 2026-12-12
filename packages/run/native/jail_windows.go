@@ -18,7 +18,6 @@ var (
 	userenvDLL                    = syscall.NewLazyDLL("userenv.dll")
 	procCreateJobObjectW          = kernel32DLL.NewProc("CreateJobObjectW")
 	procSetInformationJobObject   = kernel32DLL.NewProc("SetInformationJobObject")
-	procAssignProcessToJobObject  = kernel32DLL.NewProc("AssignProcessToJobObject")
 	procInitializeProcThreadAttr  = kernel32DLL.NewProc("InitializeProcThreadAttributeList")
 	procUpdateProcThreadAttr      = kernel32DLL.NewProc("UpdateProcThreadAttribute")
 	procDeleteProcThreadAttr      = kernel32DLL.NewProc("DeleteProcThreadAttributeList")
@@ -35,8 +34,11 @@ var (
 )
 
 const (
-	appContainerProfileName = "vercel.run.worker.v1"
-	appContainerMutexName   = `Local\vercel-run-ac-v1`
+	// Separate AppContainer identities ensure untrusted guest workers never
+	// share write ACLs with --precompile staging directories.
+	appContainerWorkerProfile     = "vercel.run.worker.v1"
+	appContainerPrecompileProfile = "vercel.run.precompile.v1"
+	appContainerMutexName         = `Local\vercel-run-ac-v1`
 
 	hresultAlreadyExists = 0x800700B7
 
@@ -49,6 +51,7 @@ const (
 	procThreadAttributeHandleList           = 0x00020002
 	procThreadAttributeMitigationPolicy     = 0x00020007
 	procThreadAttributeSecurityCapabilities = 0x00020009
+	procThreadAttributeJobList              = 0x0002000D
 
 	mitigationWin32kDisableAlwaysOn   = uint64(1) << 28
 	mitigationExtPointDisableAlwaysOn = uint64(1) << 32
@@ -205,36 +208,35 @@ func createContainmentJob() (syscall.Handle, error) {
 	return job, nil
 }
 
-func acquireNamedMutex(name string) (syscall.Handle, error) {
+// Windows named mutexes are thread-affine; pin the OS thread across
+// WaitForSingleObject and ReleaseMutex so concurrent profile/ACL operations
+// are strictly serialized without abandoned mutex stalls.
+func withNamedMutex(name string, fn func() error) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	namePtr, err := syscall.UTF16PtrFromString(name)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	r1, _, callErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
 	if r1 == 0 {
-		return 0, fmt.Errorf("CreateMutexW: %w", callErr)
+		return fmt.Errorf("CreateMutexW: %w", callErr)
 	}
 	h := syscall.Handle(r1)
-	// WAIT_OBJECT_0 (0) or WAIT_ABANDONED (0x80) both grant ownership.
+	defer syscall.CloseHandle(h)
+
 	event, err := syscall.WaitForSingleObject(h, 30_000)
 	if err != nil || (event != syscall.WAIT_OBJECT_0 && event != 0x80) {
-		_ = syscall.CloseHandle(h)
-		return 0, fmt.Errorf("WaitForSingleObject(mutex): event=%d err=%v", event, err)
+		return fmt.Errorf("WaitForSingleObject(mutex): event=%d err=%v", event, err)
 	}
-	return h, nil
+	defer procReleaseMutex.Call(uintptr(h))
+
+	return fn()
 }
 
-func ensureAppContainerSid() (uintptr, func(), error) {
-	mutex, err := acquireNamedMutex(appContainerMutexName)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer func() {
-		_, _, _ = procReleaseMutex.Call(uintptr(mutex))
-		_ = syscall.CloseHandle(mutex)
-	}()
-
-	namePtr, err := syscall.UTF16PtrFromString(appContainerProfileName)
+func ensureAppContainerSidLocked(profileName string) (uintptr, func(), error) {
+	namePtr, err := syscall.UTF16PtrFromString(profileName)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -263,7 +265,7 @@ func ensureAppContainerSid() (uintptr, func(), error) {
 		)
 	}
 	if uint32(hr) != 0 || sid == 0 {
-		return 0, nil, fmt.Errorf("CreateAppContainerProfile/DeriveSid failed: hresult=0x%08x", uint32(hr))
+		return 0, nil, fmt.Errorf("CreateAppContainerProfile/DeriveSid(%s) failed: hresult=0x%08x", profileName, uint32(hr))
 	}
 	return sid, func() {
 		_, _, _ = procFreeSid.Call(sid)
@@ -329,9 +331,11 @@ func grantPathAccess(path string, sid uintptr, accessMask, inheritance uint32) e
 	return nil
 }
 
-func copyFileAtomic(src, dst string) error {
+// Copy src to a temp file, apply the AppContainer RX ACL BEFORE publishing via
+// os.Rename so no concurrent launcher can ever observe an un-ACL'd binary.
+func stageExecutableWithACL(src, dst string, sid uintptr) error {
 	if _, err := os.Stat(dst); err == nil {
-		return nil
+		return grantPathAccess(dst, sid, fileGenericRead|fileGenericExecute, noInheritance)
 	}
 	in, err := os.Open(src)
 	if err != nil {
@@ -352,20 +356,21 @@ func copyFileAtomic(src, dst string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
+	if err := grantPathAccess(tmp, sid, fileGenericRead|fileGenericExecute, noInheritance); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
 		if _, statErr := os.Stat(dst); statErr == nil {
-			return nil
+			return grantPathAccess(dst, sid, fileGenericRead|fileGenericExecute, noInheritance)
 		}
 		return err
 	}
 	return nil
 }
 
-// Ensure the AppContainer SID has RX access to the worker binary. If the
-// installed executable lives in a read-only directory where SetNamedSecurityInfoW
-// is denied, stage a copy in %LOCALAPPDATA%\run-aot\ac-bin\ and grant RX there.
-func prepareAppContainerExecutable(exe string, sid uintptr) (string, error) {
+func prepareAppContainerExecutableLocked(exe string, sid uintptr) (string, error) {
 	if err := grantPathAccess(exe, sid, fileGenericRead|fileGenericExecute, noInheritance); err == nil {
 		return exe, nil
 	}
@@ -382,10 +387,7 @@ func prepareAppContainerExecutable(exe string, sid uintptr) (string, error) {
 		return "", err
 	}
 	stagedExe := filepath.Join(stageDir, filepath.Base(exe))
-	if err := copyFileAtomic(exe, stagedExe); err != nil {
-		return "", err
-	}
-	if err := grantPathAccess(stagedExe, sid, fileGenericRead|fileGenericExecute, noInheritance); err != nil {
+	if err := stageExecutableWithACL(exe, stagedExe, sid); err != nil {
 		return "", err
 	}
 	return stagedExe, nil
@@ -398,48 +400,71 @@ func spawnJailedWindowsChild(exe string, childArgs []string, cacheDir string, is
 	}
 	defer syscall.CloseHandle(job)
 
-	acSid, freeSid, err := ensureAppContainerSid()
-	if err != nil {
+	profileName := appContainerWorkerProfile
+	if isPrecompile {
+		profileName = appContainerPrecompileProfile
+	}
+
+	var acSid uintptr
+	var freeSid func()
+	var launchExe string
+	if err := withNamedMutex(appContainerMutexName, func() error {
+		var setupErr error
+		acSid, freeSid, setupErr = ensureAppContainerSidLocked(profileName)
+		if setupErr != nil {
+			return setupErr
+		}
+		launchExe, setupErr = prepareAppContainerExecutableLocked(exe, acSid)
+		if setupErr != nil {
+			freeSid()
+			freeSid = nil
+			return setupErr
+		}
+		if cacheDir != "" {
+			mask := uint32(fileGenericRead)
+			if isPrecompile {
+				mask = fileGenericRead | fileGenericWrite | fileGenericExecute | fileDeleteChild | deleteRight
+			}
+			if setupErr = grantPathAccess(cacheDir, acSid, mask, objectInheritAce|containerInheritAce); setupErr != nil {
+				freeSid()
+				freeSid = nil
+				return setupErr
+			}
+		}
+		return nil
+	}); err != nil {
 		return 1, err
 	}
 	defer freeSid()
-
-	launchExe, err := prepareAppContainerExecutable(exe, acSid)
-	if err != nil {
-		return 1, err
-	}
-	if cacheDir != "" {
-		mask := uint32(fileGenericRead)
-		if isPrecompile {
-			mask = fileGenericRead | fileGenericWrite | fileGenericExecute | fileDeleteChild | deleteRight
-		}
-		if err := grantPathAccess(cacheDir, acSid, mask, objectInheritAce|containerInheritAce); err != nil {
-			return 1, err
-		}
-	}
 
 	stdIn, _ := syscall.GetStdHandle(syscall.STD_INPUT_HANDLE)
 	stdOut, _ := syscall.GetStdHandle(syscall.STD_OUTPUT_HANDLE)
 	stdErr, _ := syscall.GetStdHandle(syscall.STD_ERROR_HANDLE)
 
 	var inheritHandles []syscall.Handle
-	addHandle := func(h syscall.Handle) {
+	addHandle := func(h syscall.Handle) error {
 		if h == 0 || h == syscall.InvalidHandle {
-			return
+			return nil
 		}
 		for _, existing := range inheritHandles {
 			if existing == h {
-				return
+				return nil
 			}
 		}
-		_ = syscall.SetHandleInformation(h, syscall.HANDLE_FLAG_INHERIT, syscall.HANDLE_FLAG_INHERIT)
+		if err := syscall.SetHandleInformation(h, syscall.HANDLE_FLAG_INHERIT, syscall.HANDLE_FLAG_INHERIT); err != nil {
+			return fmt.Errorf("SetHandleInformation: %w", err)
+		}
 		inheritHandles = append(inheritHandles, h)
+		return nil
 	}
-	addHandle(stdIn)
-	addHandle(stdOut)
-	addHandle(stdErr)
+	for _, h := range []syscall.Handle{stdIn, stdOut, stdErr} {
+		if err := addHandle(h); err != nil {
+			return 1, err
+		}
+	}
 
-	attrCount := uintptr(2) // SecurityCapabilities (AppContainer 0-cap) + MitigationPolicy
+	// SecurityCapabilities + MitigationPolicy + JobList (+ HandleList when non-empty).
+	attrCount := uintptr(3)
 	if len(inheritHandles) > 0 {
 		attrCount++
 	}
@@ -476,6 +501,22 @@ func spawnJailedWindowsChild(exe string, childArgs []string, cacheDir string, is
 	)
 	if r1 == 0 {
 		return 1, fmt.Errorf("UpdateProcThreadAttribute(SecurityCapabilities): %w", callErr)
+	}
+
+	// Attach the Job Object atomically during CreateProcessW so the child can
+	// never be orphaned if the launcher is killed right after process creation.
+	jobList := [1]syscall.Handle{job}
+	r1, _, callErr = procUpdateProcThreadAttr.Call(
+		uintptr(unsafe.Pointer(&attrBuf[0])),
+		0,
+		procThreadAttributeJobList,
+		uintptr(unsafe.Pointer(&jobList[0])),
+		unsafe.Sizeof(jobList),
+		0,
+		0,
+	)
+	if r1 == 0 {
+		return 1, fmt.Errorf("UpdateProcThreadAttribute(JobList): %w", callErr)
 	}
 
 	mitigation := mitigationWin32kDisableAlwaysOn |
@@ -533,6 +574,7 @@ func spawnJailedWindowsChild(exe string, childArgs []string, cacheDir string, is
 	if err != nil {
 		return 1, err
 	}
+
 	// Windows CreateProcessW(AppContainer) requires LOCALAPPDATA in the child
 	// environment block (error 203 ERROR_ENVVAR_NOT_FOUND otherwise) so it can
 	// rewrite it to the AppContainer's isolated package directory. All other
@@ -565,6 +607,7 @@ func spawnJailedWindowsChild(exe string, childArgs []string, cacheDir string, is
 		uintptr(unsafe.Pointer(&pi)),
 	)
 	runtime.KeepAlive(secCaps)
+	runtime.KeepAlive(jobList)
 	runtime.KeepAlive(mitigation)
 	runtime.KeepAlive(inheritHandles)
 	runtime.KeepAlive(attrBuf)
@@ -575,17 +618,11 @@ func spawnJailedWindowsChild(exe string, childArgs []string, cacheDir string, is
 	defer syscall.CloseHandle(pi.Process)
 	defer syscall.CloseHandle(pi.Thread)
 
-	r1, _, callErr = procAssignProcessToJobObject.Call(uintptr(job), uintptr(pi.Process))
-	if r1 == 0 {
-		_ = syscall.TerminateProcess(pi.Process, 1)
-		return 1, fmt.Errorf("AssignProcessToJobObject: %w", callErr)
-	}
-
 	if closeLauncherStdio {
-		if stdIn != 0 && stdIn != syscall.InvalidHandle {
+		if stdIn != 0 && stdIn != syscall.InvalidHandle && stdIn != stdErr {
 			_ = syscall.CloseHandle(stdIn)
 		}
-		if stdOut != 0 && stdOut != syscall.InvalidHandle && stdOut != stdIn {
+		if stdOut != 0 && stdOut != syscall.InvalidHandle && stdOut != stdIn && stdOut != stdErr {
 			_ = syscall.CloseHandle(stdOut)
 		}
 	}

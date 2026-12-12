@@ -392,10 +392,19 @@ func validateActiveDataSection(payload []byte) error {
 		if flags != 0 {
 			return fmt.Errorf("unsupported non-active data segment %d (flags=%d)", i, flags)
 		}
-		for off < len(payload) && payload[off] != 0x0b {
+		// Active segment offset expression must be i32.const <sleb128> end (0x41 ... 0x0b).
+		if off >= len(payload) || payload[off] != 0x41 {
+			return fmt.Errorf("unsupported data segment %d offset opcode", i)
+		}
+		off++
+		for off < len(payload) && (payload[off]&0x80) != 0 {
 			off++
 		}
 		if off >= len(payload) {
+			return fmt.Errorf("truncated data segment %d offset sleb128", i)
+		}
+		off++ // final SLEB128 byte
+		if off >= len(payload) || payload[off] != 0x0b {
 			return fmt.Errorf("unterminated data segment %d offset expr", i)
 		}
 		off++ // skip 0x0b end

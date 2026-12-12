@@ -409,6 +409,26 @@ describe('Linux outer seccomp-bpf filter invariants', () => {
           );
         }
       });
+
+      if (spec.arch === 'x64') {
+        it('kills x32 ABI syscalls (bit 30 set) so callers cannot bypass the denylist', () => {
+          const raw = buildLinuxOuterSeccompFilter('x64');
+          expect(raw).toBeInstanceOf(Buffer);
+          if (raw === undefined) {
+            return;
+          }
+          const instructions = decodeBpfProgram(raw);
+          // 0x40000000 (__X32_SYSCALL_BIT)
+          const x32Bit = 1_073_741_824;
+          for (const nr of [0, 1, 41, 321, 425]) {
+            const verdict = simulateBpf(
+              instructions,
+              makeSeccompData(nr + x32Bit, AUDIT_ARCH_X86_64),
+            );
+            expect(verdict, `x32 syscall ${nr}`).toBe(SECCOMP_RET_KILL_PROCESS);
+          }
+        });
+      }
     });
   }
 
@@ -994,6 +1014,9 @@ describe('macOS Seatbelt and Windows --jail launch invariants', () => {
       expect(profile).not.toContain('mach-bootstrap');
       expect(profile).not.toContain('process-fork');
       expect(profile).not.toContain('(import');
+      expect(profile).not.toContain('(allow sysctl-read)');
+      expect(profile).not.toContain('kern.proc');
+      expect(profile).toContain('(sysctl-name "hw.ncpu")');
       if (tc.mode === 'precompile') {
         expect(profile).toContain(
           '(allow file-write* (subpath (param "CACHE")))',

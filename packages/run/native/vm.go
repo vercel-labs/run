@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
+	"fmt"
 	"math"
+	"os"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -112,9 +114,10 @@ func prewarmRuntime(cacheDir string) (*prewarmed, error) {
 		_ = cache.Close(ctx)
 	}
 	// If the read-only AOT cache missed or was incompatible (for example after
-	// a CPU feature change or deleted entry, causing wazero fileCache.Add to
-	// fail with EROFS), fall back to an in-memory compilation cache rather than
-	// bricking the invocation.
+	// a CPU feature change or corrupted entry, causing wazero fileCache.Add to
+	// fail with EROFS), emit a diagnostic marker so the parent can evict and
+	// rebuild the cache while falling back to an in-memory compilation cache.
+	fmt.Fprintln(os.Stderr, "run-aot-cache-miss")
 	memCache := wazero.NewCompilationCache()
 	p, err := instantiatePrewarmed(ctx, memCache)
 	if err != nil {

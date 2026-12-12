@@ -70,7 +70,46 @@ func buildTestSeatbeltProfile(exePath, cacheDir string, writableCache bool) ([]s
 		fmt.Fprintf(&sb, "(allow file-read* (subpath %q))\n", sysPath)
 		fmt.Fprintf(&sb, "(allow file-map-executable (subpath %q))\n", sysPath)
 	}
-	sb.WriteString("(allow sysctl-read)\n")
+	sb.WriteString(`(allow sysctl-read
+  (sysctl-name "hw.activecpu")
+  (sysctl-name "hw.busfrequency")
+  (sysctl-name "hw.byteorder")
+  (sysctl-name "hw.cacheconfig")
+  (sysctl-name "hw.cachelinesize")
+  (sysctl-name "hw.cachesize")
+  (sysctl-name "hw.cpufamily")
+  (sysctl-name "hw.cpusubtype")
+  (sysctl-name "hw.cputype")
+  (sysctl-name "hw.l1dcachesize")
+  (sysctl-name "hw.l1icachesize")
+  (sysctl-name "hw.l2cachesize")
+  (sysctl-name "hw.l3cachesize")
+  (sysctl-name "hw.logicalcpu")
+  (sysctl-name "hw.logicalcpu_max")
+  (sysctl-name "hw.machine")
+  (sysctl-name "hw.memsize")
+  (sysctl-name "hw.model")
+  (sysctl-name "hw.ncpu")
+  (sysctl-name "hw.packages")
+  (sysctl-name "hw.pagesize")
+  (sysctl-name "hw.pagesize32")
+  (sysctl-name "hw.pagesize_compat")
+  (sysctl-name "hw.physicalcpu")
+  (sysctl-name "hw.physicalcpu_max")
+  (sysctl-name "hw.tbfrequency")
+  (sysctl-name-prefix "hw.optional.")
+  (sysctl-name "kern.hostname")
+  (sysctl-name "kern.maxfilesperproc")
+  (sysctl-name "kern.osproductversion")
+  (sysctl-name "kern.osrelease")
+  (sysctl-name "kern.ostype")
+  (sysctl-name "kern.osversion")
+  (sysctl-name "kern.version")
+  (sysctl-name "machdep.cpu.brand_string")
+  (sysctl-name-prefix "machdep.cpu.features")
+  (sysctl-name "security.mac.sandbox.sentinel")
+  (sysctl-name "vm.pagesize"))
+`)
 	args = append(args, "-p", sb.String(), realExe)
 	return args, nil
 }
@@ -144,6 +183,10 @@ func TestDarwinSeatbeltEnforcement(t *testing.T) {
 		// ForkExec must fail with EPERM.
 		if _, err := syscall.ForkExec("/usr/bin/true", []string{"/usr/bin/true"}, nil); !errors.Is(err, syscall.EPERM) {
 			t.Fatalf("expected EPERM on ForkExec, got %v", err)
+		}
+		// Process-table sysctl enumeration (kern.proc.all) must fail with EPERM.
+		if _, err := syscall.Sysctl("kern.proc.all"); !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("expected EPERM on sysctl(kern.proc.all), got %v", err)
 		}
 		return
 	}

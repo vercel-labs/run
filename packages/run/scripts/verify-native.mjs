@@ -67,7 +67,7 @@ for (const { goos, goarch, output } of targets) {
     );
   }
   for (const flag of [`GOOS=${goos}`, `GOARCH=${goarch}`, 'CGO_ENABLED=0']) {
-    if (!metadata.includes(`build\t${flag}\n`)) {
+    if (!metadataLines.includes(`build\t${flag}`)) {
       throw new Error(`Expected ${flag} in ${output}.`);
     }
   }

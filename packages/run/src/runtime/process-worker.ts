@@ -64,15 +64,17 @@ const BENIGN_STDIN_ERROR_CODES = new Set([
 // keyrings, userfaultfd, and memfd_create from instruction 0 of `/runner`.
 // The Go child then stacks a stricter inner allowlist (blocking openat, execve,
 // and PROT_EXEC) right before executing any untrusted guest code.
-// Seccomp BPF constants (0x80000000, 0x00050001, 0x7fff0000, 0xc000003e, 0xc00000b7).
+// Seccomp BPF constants (0x80000000, 0x00050001, 0x7fff0000, 0xc000003e, 0xc00000b7, 0x40000000).
 const BPF_LD_W_ABS = 0x20;
 const BPF_JMP_JEQ_K = 0x15;
+const BPF_JMP_JSET_K = 0x45;
 const BPF_RET_K = 0x06;
 const SECCOMP_RET_KILL_PROCESS = 2_147_483_648;
 const SECCOMP_RET_ERRNO_EPERM = 327_681;
 const SECCOMP_RET_ALLOW = 2_147_418_112;
 const AUDIT_ARCH_X86_64 = 3_221_225_534;
 const AUDIT_ARCH_AARCH64 = 3_221_225_655;
+const X32_SYSCALL_BIT = 1_073_741_824;
 
 const OUTER_DENY_SYSCALLS: Record<
   string,
@@ -102,7 +104,8 @@ export function buildLinuxOuterSeccompFilter(arch: string): Buffer | undefined {
     return undefined;
   }
   const n = spec.syscalls.length;
-  const total = 4 + n + 2;
+  const checkX32 = arch === 'x64';
+  const total = 4 + (checkX32 ? 2 : 0) + n + 2;
   const buf = Buffer.alloc(total * 8);
   let offset = 0;
   const emit = (code: number, jt: number, jf: number, k: number) => {
@@ -118,6 +121,13 @@ export function buildLinuxOuterSeccompFilter(arch: string): Buffer | undefined {
   emit(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS);
   // Load syscall number.
   emit(BPF_LD_W_ABS, 0, 0, 0);
+  // On x86_64 kernels with CONFIG_X86_X32_ABI=y, x32 syscalls share
+  // AUDIT_ARCH_X86_64 with bit 30 (__X32_SYSCALL_BIT) set. Reject all x32
+  // syscalls so callers cannot bypass the exact-match denylist.
+  if (checkX32) {
+    emit(BPF_JMP_JSET_K, 0, 1, X32_SYSCALL_BIT);
+    emit(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS);
+  }
   // Jump to deny return on any denylisted syscall.
   for (let i = 0; i < n; i += 1) {
     emit(BPF_JMP_JEQ_K, n - i, 0, spec.syscalls[i] as number);
@@ -327,7 +337,49 @@ function buildDarwinSeatbeltLaunch(
       `(allow file-map-executable (subpath "${sysPath}"))`,
     );
   }
-  lines.push('(allow sysctl-read)');
+  // Allow only the specific hardware/OS sysctls needed by Go runtime and dyld
+  // (denying process-table enumeration like kern.proc.all / kern.procargs2).
+  lines.push(
+    '(allow sysctl-read',
+    '  (sysctl-name "hw.activecpu")',
+    '  (sysctl-name "hw.busfrequency")',
+    '  (sysctl-name "hw.byteorder")',
+    '  (sysctl-name "hw.cacheconfig")',
+    '  (sysctl-name "hw.cachelinesize")',
+    '  (sysctl-name "hw.cachesize")',
+    '  (sysctl-name "hw.cpufamily")',
+    '  (sysctl-name "hw.cpusubtype")',
+    '  (sysctl-name "hw.cputype")',
+    '  (sysctl-name "hw.l1dcachesize")',
+    '  (sysctl-name "hw.l1icachesize")',
+    '  (sysctl-name "hw.l2cachesize")',
+    '  (sysctl-name "hw.l3cachesize")',
+    '  (sysctl-name "hw.logicalcpu")',
+    '  (sysctl-name "hw.logicalcpu_max")',
+    '  (sysctl-name "hw.machine")',
+    '  (sysctl-name "hw.memsize")',
+    '  (sysctl-name "hw.model")',
+    '  (sysctl-name "hw.ncpu")',
+    '  (sysctl-name "hw.packages")',
+    '  (sysctl-name "hw.pagesize")',
+    '  (sysctl-name "hw.pagesize32")',
+    '  (sysctl-name "hw.pagesize_compat")',
+    '  (sysctl-name "hw.physicalcpu")',
+    '  (sysctl-name "hw.physicalcpu_max")',
+    '  (sysctl-name "hw.tbfrequency")',
+    '  (sysctl-name-prefix "hw.optional.")',
+    '  (sysctl-name "kern.hostname")',
+    '  (sysctl-name "kern.maxfilesperproc")',
+    '  (sysctl-name "kern.osproductversion")',
+    '  (sysctl-name "kern.osrelease")',
+    '  (sysctl-name "kern.ostype")',
+    '  (sysctl-name "kern.osversion")',
+    '  (sysctl-name "kern.version")',
+    '  (sysctl-name "machdep.cpu.brand_string")',
+    '  (sysctl-name-prefix "machdep.cpu.features")',
+    '  (sysctl-name "security.mac.sandbox.sentinel")',
+    '  (sysctl-name "vm.pagesize"))',
+  );
 
   const runnerArgs: string[] = [];
   if (mode === 'interpret') {
@@ -461,9 +513,15 @@ function spawnRunner(
 ): ChildProcess {
   const useOuterSeccomp =
     process.platform === 'linux' && outerSeccompFilter !== undefined;
+  const useDarwinNestedFallback =
+    process.platform === 'darwin' &&
+    darwinNestedSeatbelt &&
+    process.env.RUN_REQUIRE_SANDBOX !== '1';
   const { command, args } = launchCommand(process.platform, executable, {
     ...options,
-    ...(process.platform === 'darwin' ? { darwinNestedSeatbelt } : undefined),
+    ...(process.platform === 'darwin'
+      ? { darwinNestedSeatbelt: useDarwinNestedFallback }
+      : undefined),
     ...(useOuterSeccomp ? { seccompFd: 3 } : undefined),
   });
   const stdio: ('ignore' | 'pipe')[] = ignoreStdio
@@ -524,8 +582,11 @@ function getBinaryKey(executable: string): string | undefined {
 function getPersistentCacheBase(): string | undefined {
   try {
     if (process.platform === 'win32') {
-      const base = process.env.LOCALAPPDATA || tmpdir();
-      return join(base, 'run-aot');
+      // Never fall back to a potentially shared tmpdir() on Windows where
+      // POSIX ownership checks do not apply; return undefined to force a
+      // process-private ephemeral mkdtempSync cache directory instead.
+      const base = process.env.LOCALAPPDATA;
+      return base ? join(base, 'run-aot') : undefined;
     }
     const base = process.env.XDG_CACHE_HOME || join(homedir(), '.cache');
     return join(base, 'run-aot');
@@ -679,6 +740,20 @@ export function getStandbyWorkerCount(): number {
   return count;
 }
 
+// Never signal a ChildProcess without a valid positive PID: after a failed
+// spawn (e.g. EMFILE/ENFILE), Node leaves proc.pid undefined while the handle
+// is still live, and proc.kill('SIGKILL') would signal PID 0 (the host group).
+function killChildProcess(proc: ChildProcess): boolean {
+  if (typeof proc.pid !== 'number' || proc.pid <= 0) {
+    return false;
+  }
+  try {
+    return proc.kill('SIGKILL');
+  } catch {
+    return false;
+  }
+}
+
 let exitCleanupRegistered = false;
 function ensureExitCleanup(): void {
   if (exitCleanupRegistered) {
@@ -687,21 +762,13 @@ function ensureExitCleanup(): void {
   exitCleanupRegistered = true;
   process.once('exit', () => {
     for (const proc of precompileProcs) {
-      try {
-        proc.kill('SIGKILL');
-      } catch {
-        // Ignore already-exited precompile children.
-      }
+      killChildProcess(proc);
     }
     precompileProcs = new Set();
     for (const pool of standbyPools.values()) {
       for (const entry of pool) {
         clearTimeout(entry.idleTimer);
-        try {
-          entry.proc.kill('SIGKILL');
-        } catch {
-          // Ignore already-exited standby children.
-        }
+        killChildProcess(entry.proc);
       }
       pool.length = 0;
     }
@@ -750,10 +817,10 @@ function discardStandby(executable: string, entry: StandbyEntry): void {
   removeStandbyEntry(executable, entry);
   try {
     entry.proc.stdin?.destroy();
-    entry.proc.kill('SIGKILL');
   } catch {
-    // Ignore already-exited standby child.
+    // Ignore already-destroyed stream.
   }
+  killChildProcess(entry.proc);
 }
 
 function isDarwinNestedSeatbeltFailure(
@@ -789,10 +856,14 @@ function activateDarwinNestedSeatbeltFallback(executable: string): boolean {
   return true;
 }
 
-function invalidateCache(executable: string): void {
+function invalidateCache(executable: string, removeCorruptDir = false): void {
+  const previousDir = readyCacheDirs.get(executable);
   readyCacheDirs.delete(executable);
   binaryHashes.delete(executable);
   discardStandbyPool(executable);
+  if (removeCorruptDir && previousDir && isPrivateOwnedDirectory(previousDir)) {
+    cleanupDir(previousDir);
+  }
 }
 
 function spawnStandby(executable: string, cacheDir: string): void {
@@ -851,7 +922,11 @@ function spawnStandby(executable: string, cacheDir: string): void {
     resolveClosed(code ?? -1);
   });
   if (!proc.stdin || !proc.stdout || !proc.stderr) {
-    discardStandby(executable, entry);
+    // Failed spawn (e.g. EMFILE/ENFILE) leaves stdio null and proc.pid
+    // undefined; mark dead without signaling PID 0.
+    entry.alive = false;
+    clearTimeout(entry.idleTimer);
+    removeStandbyEntry(executable, entry);
     return;
   }
   proc.unref();
@@ -876,7 +951,7 @@ function spawnStandby(executable: string, cacheDir: string): void {
 
 function replenishStandby(executable: string, cacheDir: string): void {
   const limit = getStandbyPoolLimit();
-  if (limit === 0) {
+  if (limit === 0 || readyCacheDirs.get(executable) !== cacheDir) {
     return;
   }
   const pool = standbyPools.get(executable);
@@ -902,9 +977,11 @@ function startBackgroundPrecompile(executable: string): void {
   if (key && base) {
     try {
       mkdirSync(base, { mode: 0o700, recursive: true });
-      pruneStaleStagingDirs(base);
-      stagingDir = mkdtempSync(join(base, `staging-${key}-`));
-      targetDir = join(base, key);
+      if (isPrivateOwnedDirectory(base)) {
+        pruneStaleStagingDirs(base);
+        stagingDir = mkdtempSync(join(base, `staging-${key}-`));
+        targetDir = join(base, key);
+      }
     } catch {
       stagingDir = undefined;
       targetDir = undefined;
@@ -924,6 +1001,10 @@ function startBackgroundPrecompile(executable: string): void {
   precompilingExecutables.add(executable);
   ensureExitCleanup();
 
+  const launchedWithSeatbelt =
+    process.platform === 'darwin' &&
+    !darwinNestedSeatbelt &&
+    process.env.RUN_REQUIRE_SANDBOX !== '1';
   let proc: ChildProcess;
   try {
     proc = spawnRunner(
@@ -951,7 +1032,7 @@ function startBackgroundPrecompile(executable: string): void {
     if (!ok) {
       cleanupDir(stagingDir as string);
       if (
-        !darwinNestedSeatbelt &&
+        launchedWithSeatbelt &&
         isDarwinNestedSeatbeltFailure(
           code,
           Buffer.concat(precompileStderr).toString('utf8'),
@@ -962,21 +1043,39 @@ function startBackgroundPrecompile(executable: string): void {
       }
       return;
     }
+    let publishedDir = targetDir;
     if (!ephemeral && targetDir && base && stagingDir !== targetDir) {
       try {
         renameSync(stagingDir as string, targetDir);
         activeTempDirs.delete(stagingDir as string);
       } catch {
-        // Another process may have published the same cache concurrently.
-        cleanupDir(stagingDir as string);
-        if (!isTrustedCacheDir(base, targetDir)) {
-          return;
+        if (isTrustedCacheDir(base, targetDir)) {
+          // Another process published a valid cache concurrently.
+          cleanupDir(stagingDir as string);
+        } else {
+          // Existing target is corrupt/partial or locked (e.g. Windows EEXIST).
+          // Attempt one safe replacement if we own it; otherwise keep our
+          // verified stagingDir as an ephemeral cache to avoid looping.
+          let replaced = false;
+          if (isPrivateOwnedDirectory(targetDir)) {
+            cleanupDir(targetDir);
+            try {
+              renameSync(stagingDir as string, targetDir);
+              activeTempDirs.delete(stagingDir as string);
+              replaced = true;
+            } catch {
+              replaced = false;
+            }
+          }
+          if (!replaced) {
+            publishedDir = stagingDir;
+          }
         }
       }
     }
-    if (targetDir) {
-      readyCacheDirs.set(executable, targetDir);
-      replenishStandby(executable, targetDir);
+    if (publishedDir) {
+      readyCacheDirs.set(executable, publishedDir);
+      replenishStandby(executable, publishedDir);
     }
   };
 
@@ -1037,10 +1136,11 @@ export function createRuntimeWorker(): RuntimeWorker {
   // Defer spawn until all listeners, cancellation and the deadline are armed.
   // eslint-disable-next-line unicorn/prefer-event-target -- The transport implements the on/off contract used by the manager.
   const events = new EventEmitter();
-  const reader = new FrameReader();
+  let reader = new FrameReader();
   let child: ChildProcess | undefined;
   let closed = Promise.resolve(0);
   let stopping = false;
+  let launchFailed = false;
   let ready = false;
   let receivedFrame = false;
   let usedCache = false;
@@ -1057,22 +1157,25 @@ export function createRuntimeWorker(): RuntimeWorker {
   let drainingFrames = false;
   let stdoutPaused = false;
   let closeCode: number | undefined;
+  let closeSignal: NodeJS.Signals | null = null;
   let stdoutEnded = false;
 
   const pendingQueuedCount = () => queuedFrames.length - queueHead;
 
-  const launchFailure = (detail?: string) => {
-    if (usedCache && activeExecutable) {
+  const launchFailure = (detail?: string, allowCacheInvalidation = true) => {
+    if (stopping || launchFailed) {
+      return;
+    }
+    launchFailed = true;
+    if (allowCacheInvalidation && usedCache && activeExecutable) {
       usedCache = false;
       invalidateCache(activeExecutable);
       startBackgroundPrecompile(activeExecutable);
     }
-    if (!stopping) {
-      const stderrDetail =
-        detail ??
-        sanitizeDiagnostic(Buffer.concat(stderrChunks).toString('utf8'));
-      events.emit('error', createLaunchError(stderrDetail || undefined));
-    }
+    const stderrDetail =
+      detail ??
+      sanitizeDiagnostic(Buffer.concat(stderrChunks).toString('utf8'));
+    events.emit('error', createLaunchError(stderrDetail || undefined));
   };
   const fail = () => {
     if (!stopping) {
@@ -1085,9 +1188,11 @@ export function createRuntimeWorker(): RuntimeWorker {
       return;
     }
     if (!receivedFrame) {
+      if (stopping) {
+        return;
+      }
       const stderrText = Buffer.concat(stderrChunks).toString('utf8');
       if (
-        !stopping &&
         !retriedNestedSeatbelt &&
         lastRunFrame !== undefined &&
         isDarwinNestedSeatbeltFailure(closeCode, stderrText)
@@ -1095,19 +1200,33 @@ export function createRuntimeWorker(): RuntimeWorker {
         if (activateDarwinNestedSeatbeltFallback(activeExecutable)) {
           retriedNestedSeatbelt = true;
           closeCode = undefined;
+          closeSignal = null;
           stdoutEnded = false;
+          stdoutPaused = false;
+          reader = new FrameReader();
           stderrChunks = [];
           stderrBytes = 0;
           child = undefined;
-          retryRef.start?.(lastRunFrame);
+          try {
+            retryRef.start?.(lastRunFrame);
+          } catch (error) {
+            launchFailure(
+              sanitizeDiagnostic(
+                error instanceof Error ? error.message : String(error),
+              ),
+              false,
+            );
+          }
           return;
         }
         launchFailure(
           'Nested macOS Seatbelt sandbox blocked by RUN_REQUIRE_SANDBOX=1',
+          false,
         );
         return;
       }
-      launchFailure();
+      // Do not blame the AOT cache when a child died by signal (e.g. external SIGKILL).
+      launchFailure(undefined, closeSignal === null);
     } else if (!stopping && !ready) {
       events.emit('exit', closeCode);
     }
@@ -1123,7 +1242,17 @@ export function createRuntimeWorker(): RuntimeWorker {
     }
     if (!receivedFrame) {
       receivedFrame = true;
+      lastRunFrame = undefined;
+      if (usedCache && activeExecutable && stderrBytes > 0) {
+        const startupStderr = Buffer.concat(stderrChunks).toString('utf8');
+        if (startupStderr.includes('run-aot-cache-miss')) {
+          usedCache = false;
+          invalidateCache(activeExecutable, true);
+          startBackgroundPrecompile(activeExecutable);
+        }
+      }
       stderrChunks = [];
+      stderrBytes = 0;
     }
     ready = (message as { type?: unknown } | null)?.type === 'ready';
     events.emit('message', message);
@@ -1175,19 +1304,31 @@ export function createRuntimeWorker(): RuntimeWorker {
   ) {
     child = proc;
     closed = closePromise;
+    let closeResolved = false;
+    const resolveCloseOnce = (code: number) => {
+      if (closeResolved) {
+        return;
+      }
+      closeResolved = true;
+      onProcClose?.(code);
+    };
     // Register process-level error and close listeners before inspecting stdio
     // streams so EMFILE/ENFILE spawns (null stdio in Node 22) fail cleanly.
-    proc.once('close', code => {
+    proc.once('close', (code, signal) => {
       const resolvedCode = code ?? -1;
-      onProcClose?.(resolvedCode);
+      resolveCloseOnce(resolvedCode);
       closeCode = resolvedCode;
+      closeSignal = signal;
       finalizeIfClosed();
     });
     proc.on('error', error => {
+      if (typeof proc.pid !== 'number' || proc.pid <= 0) {
+        resolveCloseOnce(-1);
+      }
       if (receivedFrame) {
         fail();
       } else {
-        launchFailure(sanitizeDiagnostic(error.message));
+        launchFailure(sanitizeDiagnostic(error.message), false);
       }
     });
     if (!proc.stdin || !proc.stdout || !proc.stderr) {
@@ -1329,18 +1470,14 @@ export function createRuntimeWorker(): RuntimeWorker {
     },
     terminate() {
       stopping = true;
+      lastRunFrame = undefined;
       queuedFrames.length = 0;
       queueHead = 0;
       if (child && child.exitCode === null && child.signalCode === null) {
-        // Parent EOF independently cancels the reactor. A false kill result can
-        // mean the child already exited; only 'close' releases the reservation.
+        // Parent EOF independently cancels the reactor. Never signal without a
+        // valid positive PID (a failed EMFILE spawn leaves pid undefined).
         child.stdin?.destroy();
-        try {
-          if (!child.kill('SIGKILL')) {
-            child.stdout?.destroy();
-            child.stderr?.destroy();
-          }
-        } catch {
+        if (!killChildProcess(child)) {
           child.stdout?.destroy();
           child.stderr?.destroy();
         }

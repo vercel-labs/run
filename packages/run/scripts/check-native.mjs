@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { goToolchain } from './go-toolchain.mjs';
 import { root } from './native-targets.mjs';
@@ -59,10 +59,32 @@ if (unformatted) {
 }
 
 let createdPlaceholder = false;
+const cleanupPlaceholder = () => {
+  if (!createdPlaceholder) {
+    return;
+  }
+  createdPlaceholder = false;
+  try {
+    // Only remove if still a 0-byte placeholder (never delete a concurrent build).
+    if (existsSync(snapshotPath) && statSync(snapshotPath).size === 0) {
+      rmSync(snapshotPath, { force: true });
+    }
+  } catch {
+    // Best-effort cleanup.
+  }
+};
 if (!existsSync(snapshotPath)) {
   try {
     writeFileSync(snapshotPath, '', { flag: 'wx' });
     createdPlaceholder = true;
+    process.once('SIGINT', () => {
+      cleanupPlaceholder();
+      process.exit(130);
+    });
+    process.once('SIGTERM', () => {
+      cleanupPlaceholder();
+      process.exit(143);
+    });
   } catch (error) {
     const code =
       typeof error === 'object' && error !== null && 'code' in error
@@ -88,7 +110,5 @@ try {
     });
   }
 } finally {
-  if (createdPlaceholder) {
-    rmSync(snapshotPath, { force: true });
-  }
+  cleanupPlaceholder();
 }

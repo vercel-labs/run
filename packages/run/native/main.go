@@ -558,10 +558,10 @@ func (w *worker) dequeue(synchronous bool) (response, bool) {
 
 func (w *worker) receive(synchronous bool) response {
 	w.pause()
-	defer w.resume()
 	for {
 		w.check()
 		if m, ok := w.dequeue(synchronous); ok {
+			w.resume()
 			return m
 		}
 		select {

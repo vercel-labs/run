@@ -50,9 +50,12 @@ function listGoSources(dir, prefix = '') {
 export function nativeSourceDigest() {
   const nativeDir = join(root, 'native');
   const hash = createHash('sha256');
-  for (const { full, rel } of listGoSources(nativeDir).toSorted((a, b) =>
-    a.rel.localeCompare(b.rel),
-  )) {
+  for (const { full, rel } of listGoSources(nativeDir).toSorted((a, b) => {
+    if (a.rel < b.rel) {
+      return -1;
+    }
+    return a.rel > b.rel ? 1 : 0;
+  })) {
     hash.update(rel);
     hash.update('\0');
     hash.update(readFileSync(full));

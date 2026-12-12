@@ -248,10 +248,16 @@ func (w *worker) console(callback string, argc, argv uint32) {
 		}
 	}
 	line.WriteByte('\n')
-	w.consoleBudget -= line.Len()
+	outLine := line.String()
+	w.consoleBudget -= len(outLine)
 	stream := "stdout"
 	if callback == "console.error" {
 		stream = "stderr"
 	}
-	w.send("console", fields{"stream": stream, "line": line.String()})
+	envelope := len(encode(fields{"type": "console", "invocationId": w.InvocationID, "stream": stream, "line": ""}))
+	if !stringFitsFrame(envelope, outLine) {
+		w.consoleBudget = 0
+		return
+	}
+	w.send("console", fields{"stream": stream, "line": outLine})
 }
