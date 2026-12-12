@@ -965,3 +965,89 @@ describe('TS <-> Go wire protocol static parity', () => {
     }
   });
 });
+
+describe('macOS Seatbelt and Windows --jail launch invariants', () => {
+  it('enforces strict (deny default) Seatbelt profile across macOS modes', () => {
+    const cases: {
+      arch: string;
+      cacheDir?: string;
+      mode: 'interpret' | 'precompile' | 'run';
+    }[] = [
+      { arch: 'arm64', mode: 'run' },
+      { arch: 'arm64', cacheDir: '/opt/cache/aot', mode: 'run' },
+      { arch: 'arm64', cacheDir: '/opt/cache/staging', mode: 'precompile' },
+      { arch: 'arm64', cacheDir: '/opt/cache/aot', mode: 'interpret' },
+      { arch: 'x64', cacheDir: '/opt/cache/aot', mode: 'run' },
+    ];
+
+    for (const tc of cases) {
+      const cmd = launchCommand('darwin', '/opt/run/run-darwin', tc);
+      expect(cmd.command).toBe('/usr/bin/sandbox-exec');
+      const pIdx = cmd.args.indexOf('-p');
+      expect(pIdx).toBeGreaterThan(-1);
+      const profile = cmd.args[pIdx + 1] ?? '';
+      expect(profile).toContain('(version 1)');
+      expect(profile).toContain('(deny default)');
+      expect(profile).toContain('(allow process-exec (literal (param "EXE")))');
+      expect(profile).not.toContain('network');
+      expect(profile).not.toContain('mach-lookup');
+      expect(profile).not.toContain('mach-bootstrap');
+      expect(profile).not.toContain('process-fork');
+      expect(profile).not.toContain('(import');
+      if (tc.mode === 'precompile') {
+        expect(profile).toContain(
+          '(allow file-write* (subpath (param "CACHE")))',
+        );
+      } else {
+        expect(profile).not.toContain('file-write*');
+      }
+      if (tc.arch === 'x64') {
+        expect(profile).toContain('/System/Cryptexes/Rosetta');
+      } else {
+        expect(profile).not.toContain('/System/Cryptexes/Rosetta');
+      }
+    }
+  });
+
+  it('uses direct execution on macOS only when darwinNestedSeatbelt is explicitly set', () => {
+    const nested = launchCommand('darwin', '/opt/run/run-darwin', {
+      cacheDir: '/opt/cache/aot',
+      darwinNestedSeatbelt: true,
+      mode: 'run',
+    });
+    expect(nested).toEqual({
+      args: ['--cache', '/opt/cache/aot'],
+      command: '/opt/run/run-darwin',
+    });
+  });
+
+  it('always wraps Windows launches with --jail before mode flags', () => {
+    const exe = String.raw`C:\Program Files\run\run-win32-x64.exe`;
+    expect(launchCommand('win32', exe)).toEqual({
+      args: ['--jail'],
+      command: exe,
+    });
+    expect(launchCommand('win32', exe, { mode: 'interpret' })).toEqual({
+      args: ['--jail', '--interpret'],
+      command: exe,
+    });
+    expect(
+      launchCommand('win32', exe, {
+        cacheDir: String.raw`C:\cache\aot`,
+        mode: 'run',
+      }),
+    ).toEqual({
+      args: ['--jail', '--cache', String.raw`C:\cache\aot`],
+      command: exe,
+    });
+    expect(
+      launchCommand('win32', exe, {
+        cacheDir: String.raw`C:\cache\staging`,
+        mode: 'precompile',
+      }),
+    ).toEqual({
+      args: ['--jail', '--precompile', String.raw`C:\cache\staging`],
+      command: exe,
+    });
+  });
+});

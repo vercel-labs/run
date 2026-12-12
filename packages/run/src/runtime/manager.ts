@@ -3,6 +3,7 @@ import { Buffer } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   createRuntimeWorker,
+  getSandboxMode,
   getStandbyWorkerCount,
 } from './process-worker.js';
 import type { RuntimeWorker as Worker } from './process-worker.js';
@@ -158,6 +159,7 @@ export function getRuntimeDiagnostics(): {
   activeInvocations: number;
   idleWorkers: number;
   destroyedIdleWorkers: number;
+  sandboxMode: string;
   standbyWorkers: number;
   terminatingWorkers: number;
 } {
@@ -165,6 +167,7 @@ export function getRuntimeDiagnostics(): {
     activeInvocations,
     destroyedIdleWorkers: 0,
     idleWorkers: 0,
+    sandboxMode: getSandboxMode(),
     standbyWorkers: getStandbyWorkerCount(),
     terminatingWorkers,
   };

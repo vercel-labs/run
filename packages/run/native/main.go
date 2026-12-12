@@ -362,6 +362,9 @@ func serve(r io.Reader, out io.Writer, cfg serveConfig) error {
 func main() {
 	cfg := serveConfig{sandboxed: true, fastExit: true}
 	args := os.Args[1:]
+	if len(args) >= 1 && args[0] == "--jail" {
+		os.Exit(runWindowsJail(args[1:]))
+	}
 	switch len(args) {
 	case 0:
 	case 1:

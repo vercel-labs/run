@@ -91,7 +91,10 @@ describe('standalone process transport', () => {
     });
     expect(
       launchCommand('win32', String.raw`C:\Program Files\run.exe`),
-    ).toEqual({ args: [], command: String.raw`C:\Program Files\run.exe` });
+    ).toEqual({
+      args: ['--jail'],
+      command: String.raw`C:\Program Files\run.exe`,
+    });
     expect(
       launchCommand('linux', '/path/runner', {
         cacheDir: '/tmp/aot',
@@ -121,15 +124,26 @@ describe('standalone process transport', () => {
     expect(
       launchCommand('linux', '/path/runner', { mode: 'interpret' }).args,
     ).toContain('--interpret');
+    const darwinCached = launchCommand('darwin', '/path/runner', {
+      cacheDir: '/tmp/aot',
+      mode: 'run',
+    });
+    expect(darwinCached.command).toBe('/usr/bin/sandbox-exec');
+    expect(darwinCached.args).toEqual(
+      expect.arrayContaining(['-D', 'EXE=/path/runner', '-p', '--cache']),
+    );
+    const darwinInterpret = launchCommand('darwin', '/path/runner', {
+      mode: 'interpret',
+    });
+    expect(darwinInterpret.command).toBe('/usr/bin/sandbox-exec');
+    expect(darwinInterpret.args).toContain('--interpret');
     expect(
       launchCommand('darwin', '/path/runner', {
         cacheDir: '/tmp/aot',
+        darwinNestedSeatbelt: true,
         mode: 'run',
       }),
     ).toEqual({ args: ['--cache', '/tmp/aot'], command: '/path/runner' });
-    expect(
-      launchCommand('darwin', '/path/runner', { mode: 'interpret' }),
-    ).toEqual({ args: ['--interpret'], command: '/path/runner' });
     expect(buildLinuxOuterSeccompFilter('x64')?.length).toBeGreaterThan(32);
     expect(buildLinuxOuterSeccompFilter('arm64')?.length).toBeGreaterThan(32);
     expect(buildLinuxOuterSeccompFilter('unknown')).toBeUndefined();

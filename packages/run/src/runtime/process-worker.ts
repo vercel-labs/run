@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 // @banned-pattern-ignore: audited worker transport manages only verified binary stat keys and private AOT cache directories with no user input
 import nodeFs from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { RunBridgeLimitError, RunProtocolError } from '../errors.js';
@@ -20,6 +20,7 @@ const {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -37,7 +38,9 @@ export interface RuntimeWorker {
 }
 
 export interface LaunchCommandOptions {
+  arch?: string;
   cacheDir?: string;
+  darwinNestedSeatbelt?: boolean;
   mode?: 'interpret' | 'precompile' | 'run';
   seccompFd?: number;
 }
@@ -139,10 +142,14 @@ const sanitizeDiagnostic = (text: string): string =>
     .slice(0, MAX_LAUNCH_STDERR_BYTES);
 
 const createLaunchError = (detail?: string): Error => {
-  const hint =
-    process.platform === 'linux'
-      ? ' Check /usr/bin/bwrap, user namespaces and the installed Linux binary.'
-      : ' Check the installed native binary for this platform.';
+  let hint = ' Check the installed native binary for this platform.';
+  if (process.platform === 'linux') {
+    hint =
+      ' Check /usr/bin/bwrap, user namespaces and the installed Linux binary.';
+  } else if (process.platform === 'darwin') {
+    hint =
+      ' Check /usr/bin/sandbox-exec and the installed macOS binary (set RUN_REQUIRE_SANDBOX=1 to fail closed under nested Seatbelt).';
+  }
   const suffix = detail ? ` (${detail})` : '';
   return new Error(
     `Standalone runner failed before its first message.${hint}${suffix}`,
@@ -216,68 +223,220 @@ export function encodeFrame(value: unknown): Buffer {
   return frame;
 }
 
+const DARWIN_NESTED_SEATBELT_EXIT = 71;
+const DARWIN_NESTED_SEATBELT_MARKER = 'sandbox_apply: Operation not permitted';
+
+let darwinNestedSeatbelt = false;
+
+/** @internal */
+export function getSandboxMode(): string {
+  if (process.platform === 'linux') {
+    return 'bwrap-seccomp';
+  }
+  if (process.platform === 'darwin') {
+    return darwinNestedSeatbelt ? 'darwin-nested-inherited' : 'seatbelt';
+  }
+  if (process.platform === 'win32') {
+    return 'windows-jail';
+  }
+  return 'none';
+}
+
+function canonicalizeDarwinPath(filePath: string): string {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return filePath;
+  }
+}
+
+function collectPathAncestors(paths: readonly string[]): string[] {
+  const seen = new Set<string>();
+  for (const target of paths) {
+    let cur = dirname(target);
+    while (cur && cur !== '/' && cur !== '.') {
+      seen.add(cur);
+      const parent = dirname(cur);
+      if (parent === cur) {
+        break;
+      }
+      cur = parent;
+    }
+  }
+  return [...seen].toSorted();
+}
+
+function buildDarwinSeatbeltLaunch(
+  executable: string,
+  arch: string,
+  mode: 'interpret' | 'precompile' | 'run',
+  cacheDir?: string,
+) {
+  const realExe = canonicalizeDarwinPath(executable);
+  const realCache =
+    cacheDir && mode !== 'interpret'
+      ? canonicalizeDarwinPath(cacheDir)
+      : undefined;
+
+  const params: string[] = ['-D', `EXE=${realExe}`];
+  const lines: string[] = [
+    '(version 1)',
+    '(deny default)',
+    '(allow process-exec (literal (param "EXE")))',
+    '(allow file-read* (literal (param "EXE")))',
+    '(allow file-map-executable (literal (param "EXE")))',
+  ];
+  if (realCache) {
+    params.push('-D', `CACHE=${realCache}`);
+    lines.push('(allow file-read* (subpath (param "CACHE")))');
+    if (mode === 'precompile') {
+      lines.push('(allow file-write* (subpath (param "CACHE")))');
+    }
+  }
+
+  const systemPaths = [
+    '/usr/lib',
+    '/System/Library/dyld',
+    '/System/Cryptexes/OS',
+    '/System/Volumes/Preboot/Cryptexes/OS',
+  ];
+  if (arch === 'x64') {
+    systemPaths.push(
+      '/System/Cryptexes/Rosetta',
+      '/System/Volumes/Preboot/Cryptexes/Rosetta',
+    );
+  }
+
+  // macOS dyld / libignition opens "/" as an openat root; literal "/" does not
+  // allow reading files beneath "/" without explicit allow rules.
+  lines.push('(allow file-read* (literal "/"))');
+  const ancestors = collectPathAncestors([
+    realExe,
+    ...(realCache ? [realCache] : []),
+    ...systemPaths,
+  ]);
+  for (let i = 0; i < ancestors.length; i += 1) {
+    const key = `A${i}`;
+    params.push('-D', `${key}=${ancestors[i] as string}`);
+    lines.push(`(allow file-read-metadata (literal (param "${key}")))`);
+  }
+
+  for (const sysPath of systemPaths) {
+    lines.push(
+      `(allow file-read* (subpath "${sysPath}"))`,
+      `(allow file-map-executable (subpath "${sysPath}"))`,
+    );
+  }
+  lines.push('(allow sysctl-read)');
+
+  const runnerArgs: string[] = [];
+  if (mode === 'interpret') {
+    runnerArgs.push('--interpret');
+  } else if (realCache) {
+    runnerArgs.push(
+      mode === 'precompile' ? '--precompile' : '--cache',
+      realCache,
+    );
+  }
+
+  return {
+    args: [...params, '-p', `${lines.join('\n')}\n`, realExe, ...runnerArgs],
+    command: '/usr/bin/sandbox-exec',
+  };
+}
+
+function buildModeArgs(
+  mode: 'interpret' | 'precompile' | 'run',
+  cacheDir?: string,
+): string[] {
+  if (mode === 'interpret') {
+    return ['--interpret'];
+  }
+  if (cacheDir) {
+    return [mode === 'precompile' ? '--precompile' : '--cache', cacheDir];
+  }
+  return [];
+}
+
+function buildLinuxBwrapLaunch(
+  executable: string,
+  mode: 'interpret' | 'precompile' | 'run',
+  cacheDir?: string,
+  seccompFd?: number,
+) {
+  // No PATH lookup, shell, writable scratch, /proc, /dev, network relay,
+  // home, or fallback to running outside the jail. Guest invocations run as
+  // nobody (65534:65534), scrubbed hostname, CWD /, outer --seccomp BPF, and
+  // read-only /runner + /cache. Bind /cache before --remount-ro / because
+  // bwrap creates mountpoints in argument order and --remount-ro / is
+  // non-recursive (leaving only the precompile --bind writable).
+  const args = [
+    '--unshare-user',
+    '--unshare-all',
+    '--disable-userns',
+    '--uid',
+    '65534',
+    '--gid',
+    '65534',
+    '--hostname',
+    'sandbox',
+    '--chdir',
+    '/',
+    '--cap-drop',
+    'ALL',
+    '--die-with-parent',
+    '--new-session',
+    '--clearenv',
+    '--ro-bind',
+    executable,
+    '/runner',
+  ];
+  if (cacheDir && mode === 'run') {
+    args.push('--ro-bind', cacheDir, '/cache');
+  } else if (cacheDir && mode === 'precompile') {
+    args.push('--bind', cacheDir, '/cache');
+  }
+  args.push('--remount-ro', '/');
+  if (seccompFd !== undefined) {
+    args.push('--seccomp', String(seccompFd));
+  }
+  args.push(
+    '--',
+    '/runner',
+    ...buildModeArgs(mode, cacheDir ? '/cache' : undefined),
+  );
+  return {
+    args,
+    command: '/usr/bin/bwrap',
+  };
+}
+
 export function launchCommand(
   platform: string,
   executable: string,
   options: LaunchCommandOptions = {},
 ) {
-  const { cacheDir, mode = 'run', seccompFd } = options;
+  const {
+    arch = process.arch,
+    cacheDir,
+    darwinNestedSeatbelt: nestedSeatbelt = false,
+    mode = 'run',
+    seccompFd,
+  } = options;
   if (platform === 'linux') {
-    // No PATH lookup, shell, writable scratch, /proc, /dev, network relay,
-    // home, or fallback to running outside the jail. Guest invocations run as
-    // nobody (65534:65534), scrubbed hostname, CWD /, outer --seccomp BPF, and
-    // read-only /runner + /cache. Bind /cache before --remount-ro / because
-    // bwrap creates mountpoints in argument order and --remount-ro / is
-    // non-recursive (leaving only the precompile --bind writable).
-    const args = [
-      '--unshare-user',
-      '--unshare-all',
-      '--disable-userns',
-      '--uid',
-      '65534',
-      '--gid',
-      '65534',
-      '--hostname',
-      'sandbox',
-      '--chdir',
-      '/',
-      '--cap-drop',
-      'ALL',
-      '--die-with-parent',
-      '--new-session',
-      '--clearenv',
-      '--ro-bind',
-      executable,
-      '/runner',
-    ];
-    if (cacheDir && mode === 'run') {
-      args.push('--ro-bind', cacheDir, '/cache');
-    } else if (cacheDir && mode === 'precompile') {
-      args.push('--bind', cacheDir, '/cache');
-    }
-    args.push('--remount-ro', '/');
-    if (seccompFd !== undefined) {
-      args.push('--seccomp', String(seccompFd));
-    }
-    args.push('--', '/runner');
-    if (mode === 'interpret') {
-      args.push('--interpret');
-    } else if (cacheDir) {
-      args.push(mode === 'precompile' ? '--precompile' : '--cache', '/cache');
-    }
-    return {
-      args,
-      command: '/usr/bin/bwrap',
-    };
+    return buildLinuxBwrapLaunch(executable, mode, cacheDir, seccompFd);
   }
-  if (platform === 'win32' || platform === 'darwin') {
-    let args: string[] = [];
-    if (mode === 'interpret') {
-      args = ['--interpret'];
-    } else if (cacheDir) {
-      args = [mode === 'precompile' ? '--precompile' : '--cache', cacheDir];
+  if (platform === 'darwin') {
+    if (!nestedSeatbelt) {
+      return buildDarwinSeatbeltLaunch(executable, arch, mode, cacheDir);
     }
-    return { args, command: executable };
+    return { args: buildModeArgs(mode, cacheDir), command: executable };
+  }
+  if (platform === 'win32') {
+    return {
+      args: ['--jail', ...buildModeArgs(mode, cacheDir)],
+      command: executable,
+    };
   }
   throw new Error('Unsupported standalone runner platform.');
 }
@@ -304,6 +463,7 @@ function spawnRunner(
     process.platform === 'linux' && outerSeccompFilter !== undefined;
   const { command, args } = launchCommand(process.platform, executable, {
     ...options,
+    ...(process.platform === 'darwin' ? { darwinNestedSeatbelt } : undefined),
     ...(useOuterSeccomp ? { seccompFd: 3 } : undefined),
   });
   const stdio: ('ignore' | 'pipe')[] = ignoreStdio
@@ -589,9 +749,18 @@ function discardStandby(executable: string, entry: StandbyEntry): void {
   }
 }
 
-function invalidateCache(executable: string): void {
-  readyCacheDirs.delete(executable);
-  binaryHashes.delete(executable);
+function isDarwinNestedSeatbeltFailure(
+  code: number | null | undefined,
+  stderrText: string,
+): boolean {
+  return (
+    process.platform === 'darwin' &&
+    code === DARWIN_NESTED_SEATBELT_EXIT &&
+    stderrText.includes(DARWIN_NESTED_SEATBELT_MARKER)
+  );
+}
+
+function discardStandbyPool(executable: string): void {
   const pool = standbyPools.get(executable);
   if (!pool) {
     return;
@@ -602,6 +771,21 @@ function invalidateCache(executable: string): void {
       discardStandby(executable, entry);
     }
   }
+}
+
+function activateDarwinNestedSeatbeltFallback(executable: string): boolean {
+  if (process.env.RUN_REQUIRE_SANDBOX === '1') {
+    return false;
+  }
+  darwinNestedSeatbelt = true;
+  discardStandbyPool(executable);
+  return true;
+}
+
+function invalidateCache(executable: string): void {
+  readyCacheDirs.delete(executable);
+  binaryHashes.delete(executable);
+  discardStandbyPool(executable);
 }
 
 function spawnStandby(executable: string, cacheDir: string): void {
@@ -648,6 +832,15 @@ function spawnStandby(executable: string, cacheDir: string): void {
     entry.alive = false;
     clearTimeout(entry.idleTimer);
     removeStandbyEntry(executable, entry);
+    if (
+      !darwinNestedSeatbelt &&
+      isDarwinNestedSeatbeltFailure(
+        code,
+        Buffer.concat(entry.stderrChunks).toString('utf8'),
+      )
+    ) {
+      activateDarwinNestedSeatbeltFallback(executable);
+    }
     resolveClosed(code ?? -1);
   });
   if (!proc.stdin || !proc.stdout || !proc.stderr) {
@@ -738,8 +931,10 @@ function startBackgroundPrecompile(executable: string): void {
   }
   precompileProcs.add(proc);
 
+  const precompileStderr: Buffer[] = [];
+  let precompileStderrBytes = 0;
   let done = false;
-  const finish = (ok: boolean) => {
+  const finish = (ok: boolean, code?: number | null) => {
     if (done) {
       return;
     }
@@ -748,6 +943,16 @@ function startBackgroundPrecompile(executable: string): void {
     precompilingExecutables.delete(executable);
     if (!ok) {
       cleanupDir(stagingDir as string);
+      if (
+        !darwinNestedSeatbelt &&
+        isDarwinNestedSeatbeltFailure(
+          code,
+          Buffer.concat(precompileStderr).toString('utf8'),
+        ) &&
+        activateDarwinNestedSeatbeltFallback(executable)
+      ) {
+        startBackgroundPrecompile(executable);
+      }
       return;
     }
     if (!ephemeral && targetDir && base && stagingDir !== targetDir) {
@@ -769,11 +974,24 @@ function startBackgroundPrecompile(executable: string): void {
   };
 
   proc.once('error', () => finish(false));
-  proc.once('close', code => finish(code === 0));
+  proc.once('close', code => finish(code === 0, code));
   proc.unref();
   if (proc.stderr) {
     unrefStream(proc.stderr);
-    proc.stderr.resume();
+    proc.stderr.on('data', (chunk: Buffer) => {
+      if (precompileStderrBytes >= MAX_LAUNCH_STDERR_BYTES) {
+        return;
+      }
+      const slice = chunk.subarray(
+        0,
+        MAX_LAUNCH_STDERR_BYTES - precompileStderrBytes,
+      );
+      precompileStderr.push(slice);
+      precompileStderrBytes += slice.length;
+    });
+    proc.stderr.on('error', () => {
+      // Diagnostic-only stream.
+    });
   }
 }
 
@@ -820,6 +1038,11 @@ export function createRuntimeWorker(): RuntimeWorker {
   let receivedFrame = false;
   let usedCache = false;
   let activeExecutable = '';
+  let lastRunFrame: Buffer | undefined;
+  let retriedNestedSeatbelt = false;
+  const retryRef: { start: ((runFrame: Buffer) => void) | undefined } = {
+    start: undefined,
+  };
   let stderrChunks: Buffer[] = [];
   let stderrBytes = 0;
   const queuedFrames: unknown[] = [];
@@ -855,6 +1078,28 @@ export function createRuntimeWorker(): RuntimeWorker {
       return;
     }
     if (!receivedFrame) {
+      const stderrText = Buffer.concat(stderrChunks).toString('utf8');
+      if (
+        !stopping &&
+        !retriedNestedSeatbelt &&
+        lastRunFrame !== undefined &&
+        isDarwinNestedSeatbeltFailure(closeCode, stderrText)
+      ) {
+        if (activateDarwinNestedSeatbeltFallback(activeExecutable)) {
+          retriedNestedSeatbelt = true;
+          closeCode = undefined;
+          stdoutEnded = false;
+          stderrChunks = [];
+          stderrBytes = 0;
+          child = undefined;
+          retryRef.start?.(lastRunFrame);
+          return;
+        }
+        launchFailure(
+          'Nested macOS Seatbelt sandbox blocked by RUN_REQUIRE_SANDBOX=1',
+        );
+        return;
+      }
       launchFailure();
     } else if (!stopping && !ready) {
       events.emit('exit', closeCode);
@@ -942,13 +1187,14 @@ export function createRuntimeWorker(): RuntimeWorker {
       return proc;
     }
     proc.stdin.on('error', (error: NodeJS.ErrnoException) => {
-      if (!receivedFrame) {
-        launchFailure(sanitizeDiagnostic(error.message));
+      // Child may exit right after writing result+ready to stdout (or before
+      // first frame, e.g. nested Seatbelt exit 71) while the host writes to
+      // stdin. Let stdout/close determine the outcome with full stderr.
+      if (error.code && BENIGN_STDIN_ERROR_CODES.has(error.code)) {
         return;
       }
-      // Child may exit right after writing result+ready to stdout while the
-      // host concurrently sends a bridge response or cancel. Let stdout drain.
-      if (error.code && BENIGN_STDIN_ERROR_CODES.has(error.code)) {
+      if (!receivedFrame) {
+        launchFailure(sanitizeDiagnostic(error.message));
         return;
       }
       fail();
@@ -1011,6 +1257,7 @@ export function createRuntimeWorker(): RuntimeWorker {
   }
 
   function start(runFrame: Buffer) {
+    lastRunFrame = runFrame;
     const executable = runnerPath();
     activeExecutable = executable;
     const cacheDir = resolveReadyCacheDir(executable);
@@ -1040,6 +1287,7 @@ export function createRuntimeWorker(): RuntimeWorker {
     const { promise, resolve } = createPromiseWithResolvers<number>();
     wireProcess(proc, promise, resolve).stdin?.write(runFrame);
   }
+  retryRef.start = start;
 
   return Object.assign(events, {
     postMessage(message: MainToWorkerMessage) {

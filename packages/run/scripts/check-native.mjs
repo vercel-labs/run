@@ -13,7 +13,9 @@ const VET_TARGETS = [
   { goarch: 'amd64', goos: 'linux' },
   { goarch: 'arm64', goos: 'linux' },
   { goarch: 'arm64', goos: 'darwin' },
+  { goarch: 'amd64', goos: 'darwin' },
   { goarch: 'amd64', goos: 'windows' },
+  { goarch: 'arm64', goos: 'windows' },
 ];
 
 /**
