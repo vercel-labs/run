@@ -1,6 +1,9 @@
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { createRunner, getHostFunctionContext, run } from '../dist/index.js';
-import { getRuntimeDiagnostics } from '../dist/runtime/manager.js';
+
+const distUrl = new URL('../dist/', import.meta.url).href;
+/** @type {typeof import('../src/runtime/manager.js')} */
+const { getRuntimeDiagnostics } = await import(`${distUrl}runtime/manager.js`);
 
 const iterations = positiveInteger(
   process.env.RUN_HARDENING_SOAK_ITERATIONS,
@@ -84,7 +87,7 @@ for (let index = 0; index < iterations; index += 1) {
         pause: () => {
           const context = getHostFunctionContext();
           if (!context.resume) {
-            context.interrupt({ kind: 'pause' });
+            return context.interrupt({ kind: 'pause' });
           }
           return context.resume.resolution;
         },

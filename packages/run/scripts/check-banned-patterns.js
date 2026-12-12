@@ -295,13 +295,13 @@ const BANNED_PATTERNS = [
     ],
   },
   {
-    name: 'createRequire() usage outside approved worker module',
+    name: 'createRequire() usage in runtime source',
     // Skip comment lines
     pattern: /^(?!\s*(?:\/\/|\/?\*)).*\bcreateRequire\s*\(/,
-    filePattern: /src\/(?!commands\/python3\/worker\.ts$).*\.ts$/,
+    filePattern: /src\/.*\.ts$/,
     message:
       'createRequire can expose unrestricted module-loading behavior and should be\n' +
-      'confined to audited worker bootstrap code.',
+      'confined to audited module-loading boundaries.',
     solutions: [
       'Use static imports for known dependencies',
       'If truly needed, confine to an audited module and document the threat model',
@@ -309,10 +309,10 @@ const BANNED_PATTERNS = [
     ],
   },
   {
-    name: 'Module._load/_resolveFilename access outside approved worker module',
+    name: 'Module._load/_resolveFilename access in runtime source',
     // Skip comment lines
     pattern: /^(?!\s*(?:\/\/|\/?\*)).*\._(?:load|resolveFilename)\s*\(/,
-    filePattern: /src\/(?!commands\/python3\/worker\.ts$).*\.ts$/,
+    filePattern: /src\/.*\.ts$/,
     message:
       'Direct Module._load/_resolveFilename access bypasses normal module boundaries\n' +
       'and can reintroduce dangerous host-module execution paths.',
@@ -320,6 +320,19 @@ const BANNED_PATTERNS = [
       'Use normal static imports',
       'If unavoidable, isolate in one audited module with clear invariants',
       'Use @banned-pattern-ignore only with concrete approval rationale',
+    ],
+  },
+  {
+    name: 'Child process shell invocation',
+    // Skip comment lines
+    pattern: /^(?!\s*(?:\/\/|\/?\*)).*\bshell\s*:\s*true\b/,
+    filePattern: /src\/.*\.ts$/,
+    message:
+      'Spawning a child process with shell: true passes arguments through a host\n' +
+      'shell and creates command-injection risks.',
+    solutions: [
+      'Pass an explicit executable path and argv array with shell: false',
+      'Avoid invoking a host shell from runtime source',
     ],
   },
   {
@@ -1164,10 +1177,12 @@ export function runScanner(scanRoot = process.cwd(), options = {}) {
     const byPattern = new Map();
     for (const v of violations) {
       const key = v.pattern.name;
-      if (!byPattern.has(key)) {
-        byPattern.set(key, []);
+      let list = byPattern.get(key);
+      if (!list) {
+        list = [];
+        byPattern.set(key, list);
       }
-      byPattern.get(key).push(v);
+      list.push(v);
     }
 
     console.error('\n\x1B[31m✖ Banned Code Patterns Detected\x1B[0m\n');

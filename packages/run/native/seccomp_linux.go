@@ -10,33 +10,13 @@ import (
 )
 
 const (
-	bpfLD   = 0x00
-	bpfJMP  = 0x05
-	bpfRET  = 0x06
-	bpfW    = 0x00
-	bpfABS  = 0x20
-	bpfJEQ  = 0x10
-	bpfJSET = 0x40
-	bpfK    = 0x00
-
-	seccompRetKillProcess = 0x80000000
-	seccompRetErrno       = 0x00050000
-	seccompRetAllow       = 0x7fff0000
-	seccompRetEperm       = seccompRetErrno | uint32(syscall.EPERM)
-
 	prSetNoNewPrivs        = 38
 	seccompSetModeFilter   = 1
 	seccompFilterFlagTsync = 1
-
-	protExec = 0x4
 )
 
-type sockFilter struct {
-	code uint16
-	jt   uint8
-	jf   uint8
-	k    uint32
-}
+// Compile-time check that seccompErrnoEperm matches Linux syscall.EPERM.
+const _ = uint(int(syscall.EPERM)-seccompErrnoEperm) + uint(seccompErrnoEperm-int(syscall.EPERM))
 
 type sockFprog struct {
 	len    uint16
@@ -45,46 +25,7 @@ type sockFprog struct {
 }
 
 func buildSeccompProgram() []sockFilter {
-	allowed := allowedSyscalls()
-	if len(allowed) > 250 {
-		panic("seccomp allowlist exceeds BPF jump range")
-	}
-	prog := make([]sockFilter, 0, 14+len(allowed))
-	// 1. Validate architecture.
-	prog = append(prog,
-		sockFilter{code: bpfLD | bpfW | bpfABS, k: 4},
-		sockFilter{code: bpfJMP | bpfJEQ | bpfK, jt: 1, jf: 0, k: auditArch},
-		sockFilter{code: bpfRET | bpfK, k: seccompRetKillProcess},
-		// 2. Load syscall number.
-		sockFilter{code: bpfLD | bpfW | bpfABS, k: 0},
-		// 3. Enforce W^X on mmap/mprotect: block PROT_EXEC after AOT code is loaded.
-		sockFilter{code: bpfJMP | bpfJEQ | bpfK, jt: 1, jf: 0, k: uint32(syscall.SYS_MMAP)},
-		sockFilter{code: bpfJMP | bpfJEQ | bpfK, jt: 0, jf: 6, k: uint32(syscall.SYS_MPROTECT)},
-		// checkProt (6 instructions): args[2] is prot (little-endian: lo@32, hi@36).
-		sockFilter{code: bpfLD | bpfW | bpfABS, k: 36},
-		sockFilter{code: bpfJMP | bpfJEQ | bpfK, jt: 0, jf: 3, k: 0},
-		sockFilter{code: bpfLD | bpfW | bpfABS, k: 32},
-		sockFilter{code: bpfJMP | bpfJSET | bpfK, jt: 1, jf: 0, k: protExec},
-		sockFilter{code: bpfRET | bpfK, k: seccompRetAllow},
-		sockFilter{code: bpfRET | bpfK, k: seccompRetEperm},
-	)
-	// 4. Strict allowlist of steady-state Go runtime and pipe I/O syscalls.
-	n := len(allowed)
-	for i, nr := range allowed {
-		prog = append(prog, sockFilter{
-			code: bpfJMP | bpfJEQ | bpfK,
-			jt:   uint8(n - i),
-			jf:   0,
-			k:    nr,
-		})
-	}
-	// Default deny with EPERM so blocked syscalls fail closed and optional
-	// Go runtime probes (like rseq/clone3/epoll_pwait2) degrade cleanly.
-	prog = append(prog,
-		sockFilter{code: bpfRET | bpfK, k: seccompRetEperm},
-		sockFilter{code: bpfRET | bpfK, k: seccompRetAllow},
-	)
-	return prog
+	return buildSeccompProgramForSpec(currentSeccompSpec())
 }
 
 func hardenProcess() error {

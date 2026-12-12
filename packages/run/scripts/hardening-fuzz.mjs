@@ -1,10 +1,14 @@
 import { createSignedContinuationCodec } from '../dist/index.js';
-import { assertContinuationState } from '../dist/continuation-validation.js';
-import {
-  assertMainToWorkerMessage,
-  assertWorkerToMainMessage,
-} from '../dist/runtime/protocol-validation.js';
-import { normalizeOptions } from '../dist/utils/options.js';
+
+const dist = new URL('../dist/', import.meta.url).href;
+/** @type {typeof import('../src/continuation-validation.js')} */
+const continuationModule = await import(`${dist}continuation-validation.js`);
+/** @type {typeof import('../src/runtime/protocol-validation.js')} */
+const protocolModule = await import(`${dist}runtime/protocol-validation.js`);
+/** @type {typeof import('../src/utils/options.js')} */
+const optionsModule = await import(`${dist}utils/options.js`);
+
+const { normalizeOptions } = optionsModule;
 
 const iterations = positiveInteger(
   process.env.RUN_HARDENING_FUZZ_ITERATIONS,
@@ -14,6 +18,7 @@ const seed = positiveInteger(process.env.RUN_HARDENING_SEED, 1_592_594_996);
 const randomModulus = 2_147_483_647;
 let randomState = seed % randomModulus || 1;
 
+/** @type {import('../dist/index.js').RunContinuationState} */
 const state = {
   determinism: {
     dateNowMs: 1_700_000_000_000,
@@ -36,14 +41,14 @@ const state = {
   version: 2,
 };
 
-assertContinuationState(
+continuationModule.assertContinuationState(
   state,
   state.source,
   state.scopeHash,
   normalizeOptions(),
 );
 const codec = createSignedContinuationCodec({ secret: 's'.repeat(32) });
-const token = codec.encode(state);
+const token = await codec.encode(state);
 let tokenRejections = 0;
 let stateRejections = 0;
 let protocolRejections = 0;
@@ -86,9 +91,9 @@ const validProtocolMessages = [
 // A broken seed would make every mutation look like a successful rejection.
 for (const { direction, value } of validProtocolMessages) {
   if (direction === 'main') {
-    assertMainToWorkerMessage(value);
+    protocolModule.assertMainToWorkerMessage(value);
   } else {
-    assertWorkerToMainMessage(value);
+    protocolModule.assertWorkerToMainMessage(value);
   }
 }
 
@@ -108,6 +113,7 @@ for (let iteration = 0; iteration < iterations; iteration += 1) {
     }
   }
 
+  /** @type {any} */
   const malformedState = structuredClone(state);
   switch (next() % 6) {
     case 0: {
@@ -135,7 +141,7 @@ for (let iteration = 0; iteration < iterations; iteration += 1) {
     }
   }
   try {
-    assertContinuationState(
+    continuationModule.assertContinuationState(
       malformedState,
       state.source,
       state.scopeHash,
@@ -151,8 +157,8 @@ for (let iteration = 0; iteration < iterations; iteration += 1) {
 
   const protocolValue = generatedValue(0);
   for (const validate of [
-    value => assertMainToWorkerMessage(value),
-    value => assertWorkerToMainMessage(value),
+    value => protocolModule.assertMainToWorkerMessage(value),
+    value => protocolModule.assertWorkerToMainMessage(value),
   ]) {
     try {
       validate(protocolValue);
@@ -167,10 +173,11 @@ for (let iteration = 0; iteration < iterations; iteration += 1) {
   const candidate = structuredClone(
     validProtocolMessages[next() % validProtocolMessages.length],
   );
+  /** @type {(value: unknown) => void} */
   const validateCandidate =
     candidate.direction === 'main'
-      ? assertMainToWorkerMessage
-      : assertWorkerToMainMessage;
+      ? protocolModule.assertMainToWorkerMessage
+      : protocolModule.assertWorkerToMainMessage;
   let protocolMutation = candidate.value;
   if (next() % 2 === 0) {
     const keys = Object.keys(protocolMutation);

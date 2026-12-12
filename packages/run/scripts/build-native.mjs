@@ -24,6 +24,7 @@ export async function generateSnapshot(go, outPath) {
     writeFileSync(setupInput, setupSource);
     // Clear any inherited target GOOS/GOARCH so the host snapshot generator
     // always builds and executes for the host architecture.
+    /** @type {NodeJS.ProcessEnv} */
     const hostEnv = { ...process.env, CGO_ENABLED: '0' };
     delete hostEnv.GOOS;
     delete hostEnv.GOARCH;

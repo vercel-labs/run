@@ -18,7 +18,14 @@ const GO_SHA256 =
 function hasSupportedGo(binary) {
   const check = spawnSync(binary, ['version'], { encoding: 'utf8' });
   if (check.status !== 0) {
-    return { code: check.error?.code, ok: false };
+    const { error } = check;
+    return {
+      code:
+        error && 'code' in error && typeof error.code === 'string'
+          ? error.code
+          : undefined,
+      ok: false,
+    };
   }
   const match = /go(\d+)\.(\d+)/u.exec(check.stdout);
   if (!match) {

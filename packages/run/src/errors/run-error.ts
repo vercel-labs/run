@@ -28,7 +28,7 @@ export class RunError extends Error {
       error !== null &&
       typeof error === 'object' &&
       runErrorSymbol in error &&
-      (error as Record<symbol, unknown>)[runErrorSymbol] === true
+      (error as unknown as RunError)[runErrorSymbol] === true
     );
   }
 }

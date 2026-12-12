@@ -43,7 +43,7 @@ results.interruptAndReplayMs = await measureMany(
         pause: () => {
           const context = getHostFunctionContext();
           if (!context.resume) {
-            context.interrupt({ kind: 'pause' });
+            return context.interrupt({ kind: 'pause' });
           }
           return context.resume.resolution;
         },

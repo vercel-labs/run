@@ -31,10 +31,11 @@
   "scripts": {
     "build": "pnpm clean && tsup --tsconfig tsconfig.build.json && node scripts/embed-guest-serde.mjs && pnpm build:native",
     "build:watch": "node scripts/build-watch.mjs",
-    "check": "pnpm lint:banned && ultracite check",
+    "check": "pnpm lint:banned && ultracite check && pnpm check:native",
+    "check:native": "node scripts/check-native.mjs",
     "clean": "del-cli dist *.tsbuildinfo",
     "fix": "ultracite fix",
-    "type-check": "tsc -p tsconfig.build.json --noEmit && tsc -p src/tsconfig.json",
+    "type-check": "tsc -p tsconfig.build.json --noEmit && tsc -p src/tsconfig.json && tsc -p scripts/tsconfig.json",
     "test": "pnpm test:node && pnpm test:package",
     "test:bun": "pnpm build && pnpm test:bun:ci",
     "test:bun:ci": "bun scripts/bun-smoke.mjs && bun --bun vitest --run && bun --bun vitest --mode package --run",

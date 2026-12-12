@@ -54,8 +54,17 @@ for (const { goos, goarch, output } of targets) {
   const metadata = execFileSync(go, ['version', '-m', output], {
     encoding: 'utf8',
   });
-  if (!metadata.includes('dep\tgithub.com/tetratelabs/wazero\tv1.10.1\t')) {
-    throw new Error(`Unexpected wazero dependency in ${output}.`);
+  const metadataLines = metadata.split(/\r?\n/u).map(line => line.trimStart());
+  const depLines = metadataLines.filter(line => line.startsWith('dep\t'));
+  const expectedDepPrefix = 'dep\tgithub.com/tetratelabs/wazero\tv1.10.1\t';
+  if (
+    depLines.length !== 1 ||
+    !depLines[0]?.startsWith(expectedDepPrefix) ||
+    metadataLines.some(line => line.startsWith('=>\t'))
+  ) {
+    throw new Error(
+      `Unexpected Go dependencies in ${output}:\n${depLines.join('\n') || '(none)'}`,
+    );
   }
   for (const flag of [`GOOS=${goos}`, `GOARCH=${goarch}`, 'CGO_ENABLED=0']) {
     if (!metadata.includes(`build\t${flag}\n`)) {
