@@ -47,8 +47,13 @@ jobs:
 
       - name: Static analysis and type-check
         run: |
-          pnpm --filter run check
+          pnpm --filter run lint:banned
+          pnpm --filter run check:native
           pnpm --filter run type-check
+
+      - name: Format and lint check (ultracite)
+        if: runner.os != 'Windows'
+        run: pnpm --filter run check
 
       - name: Build and verify all native targets
         run: |
