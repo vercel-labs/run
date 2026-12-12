@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * Lint script to detect potentially unsafe code patterns.
  *
@@ -914,7 +913,9 @@ function isLineSafe(lines, lineIndex, pattern, filePath) {
  * @param {string} filePath
  */
 function scanFile(filePath) {
-  if (shouldSkipFile(filePath)) {
+  // Match path-scoped rules identically on Windows, but keep native paths for I/O.
+  const rulePath = filePath.split(sep).join('/');
+  if (shouldSkipFile(rulePath)) {
     return;
   }
 
@@ -936,7 +937,7 @@ function scanFile(filePath) {
     if (fd !== undefined) {closeSync(fd);}
   }
   const lines = content.split('\n');
-  const isSecurityModule = /src\/security\//.test(filePath);
+  const isSecurityModule = /src\/security\//.test(rulePath);
 
   // First pass: collect all ignore comments in this file
   for (let i = 0; i < lines.length; i++) {
@@ -962,7 +963,7 @@ function scanFile(filePath) {
       if (isSecurityModule && pattern.scanSecurity !== true) {
         continue;
       }
-      if (pattern.filePattern && !pattern.filePattern.test(filePath)) {
+      if (pattern.filePattern && !pattern.filePattern.test(rulePath)) {
         continue;
       }
       // Use a fresh regex for each test to avoid lastIndex issues
@@ -1021,7 +1022,7 @@ function safeRelativePath(path) {
     ? '.'
     : (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)
       ? '<outside-root>'
-      : rel);
+      : rel.split(sep).join('/'));
 }
 
 function isWithinRoot(canonicalPath) {
@@ -1078,7 +1079,8 @@ function scanDirectory(dir) {
 
   for (const entry of entries) {
     const fullPath = join(dir, entry);
-    if (SKIP_PATH_PATTERNS.some(pattern => pattern.test(fullPath))) {
+    const rulePath = fullPath.split(sep).join('/');
+    if (SKIP_PATH_PATTERNS.some(pattern => pattern.test(rulePath))) {
       continue;
     }
     let stat;
@@ -1192,7 +1194,7 @@ export function runScanner(scanRoot = process.cwd(), options = {}) {
       );
 
       for (const v of patternViolations) {
-        const relPath = relative(rootDir, v.file);
+        const relPath = safeRelativePath(v.file);
         console.error(`\x1B[36m${relPath}:${v.line}\x1B[0m`);
         console.error(v.context);
         console.error('');
@@ -1217,7 +1219,7 @@ export function runScanner(scanRoot = process.cwd(), options = {}) {
     );
 
     for (const ignore of unusedIgnores) {
-      const relPath = relative(rootDir, ignore.file);
+      const relPath = safeRelativePath(ignore.file);
       console.error(`\x1B[36m${relPath}:${ignore.line}\u001b[0m`);
       console.error(`  ${ignore.content}`);
       console.error('');
