@@ -1,15 +1,21 @@
 import { Buffer } from 'node:buffer';
-import { runManaged } from './runtime/manager.js';
 import { createSignedContinuationCodec } from './continuation-codec.js';
+import { createRunnerToken } from './runtime/invocation-sentinel.js';
 import type {
+  HostFunctionSnapshot,
+  InvokableHostFunction,
+} from './runtime/invocation-sentinel.js';
+import { runManaged } from './runtime/manager.js';
+import type {
+  ContinuationCodec,
   HostFunctionManifest,
   HostFunctions,
-  SyncHostFunctions,
-  ContinuationCodec,
   RunInput,
+  RunModuleLoader,
+  RunResult,
   Runner,
   RunnerOptions,
-  RunResult,
+  SyncHostFunctions,
 } from './types.js';
 
 const isRunSourceType = (
@@ -118,10 +124,11 @@ const assertEnumerableProperties = (
   }
 };
 
-const validateHostFunctions = (
+const validateAndSnapshotHostFunctions = (
   hostFunctions: HostFunctions,
-): HostFunctionManifest => {
+): { manifest: HostFunctionManifest; snapshot: HostFunctionSnapshot } => {
   const hostFunctionManifest = new Map<string, ReadonlySet<string>>();
+  const snapshot = new Map<string, InvokableHostFunction>();
   assertEnumerableProperties(
     hostFunctions,
     namespace => `Host function namespace "${namespace}"`,
@@ -171,10 +178,41 @@ const validateHostFunctions = (
         );
       }
       hostFunctionNames.add(name);
+      snapshot.set(
+        `${namespace}.${name}`,
+        hostFunction as InvokableHostFunction,
+      );
     }
     hostFunctionManifest.set(namespace, hostFunctionNames);
   }
-  return hostFunctionManifest;
+  return { manifest: hostFunctionManifest, snapshot };
+};
+
+const snapshotModuleLoader = (
+  moduleLoader: RunModuleLoader | undefined,
+): RunModuleLoader | undefined => {
+  if (moduleLoader === undefined) {
+    return undefined;
+  }
+  if (typeof moduleLoader !== 'object' || moduleLoader === null) {
+    throw new TypeError('Invalid moduleLoader configuration.');
+  }
+  const { identity, load, normalize } = moduleLoader;
+  if (
+    typeof load !== 'function' ||
+    (normalize !== undefined && typeof normalize !== 'function') ||
+    (identity !== undefined &&
+      (typeof identity !== 'string' || Buffer.byteLength(identity) > 512))
+  ) {
+    throw new TypeError('Invalid moduleLoader configuration.');
+  }
+  return Object.freeze({
+    ...(identity === undefined ? {} : { identity }),
+    load: load.bind(moduleLoader),
+    ...(normalize === undefined
+      ? {}
+      : { normalize: normalize.bind(moduleLoader) }),
+  });
 };
 
 const copyRunInput = <TOKEN>(
@@ -205,6 +243,12 @@ export const createRunner = <TOKEN = string>(
       'Runner continuationCodec and continuationSecret cannot be used together.',
     );
   }
+  if (
+    options.requireContinuationContext !== undefined &&
+    typeof options.requireContinuationContext !== 'boolean'
+  ) {
+    throw new TypeError('Runner requireContinuationContext must be a boolean.');
+  }
   const configuredSecret =
     options.continuationSecret ?? process.env.RUN_CONTINUATION_SECRET;
   const continuationCodec =
@@ -215,9 +259,15 @@ export const createRunner = <TOKEN = string>(
           secret: configuredSecret,
         }) as ContinuationCodec<TOKEN>));
   const continuationAudience = options.continuationAudience ?? 'run';
+  const requireContinuationContext =
+    options.requireContinuationContext ?? false;
   const syncHostFunctions: SyncHostFunctions =
     options.syncHostFunctions ?? Object.create(null);
-  const syncHostFunctionManifest = validateHostFunctions(syncHostFunctions);
+  const {
+    manifest: syncHostFunctionManifest,
+    snapshot: syncHostFunctionSnapshot,
+  } = validateAndSnapshotHostFunctions(syncHostFunctions);
+  const runnerToken = createRunnerToken();
   if (
     continuationAudience.length === 0 ||
     Buffer.byteLength(continuationAudience) > 512
@@ -230,8 +280,10 @@ export const createRunner = <TOKEN = string>(
     async run<OUTPUT = unknown>(
       input: RunInput<TOKEN>,
     ): Promise<RunResult<OUTPUT, TOKEN>> {
-      const hostFunctions = input.hostFunctions ?? Object.create(null);
-      const hostFunctionManifest = validateHostFunctions(hostFunctions);
+      const copiedInput = copyRunInput(input);
+      const hostFunctions = copiedInput.hostFunctions ?? Object.create(null);
+      const { manifest: hostFunctionManifest, snapshot: hostFunctionSnapshot } =
+        validateAndSnapshotHostFunctions(hostFunctions);
       for (const namespace of syncHostFunctionManifest.keys()) {
         if (hostFunctionManifest.has(namespace)) {
           throw new TypeError(
@@ -240,48 +292,49 @@ export const createRunner = <TOKEN = string>(
         }
       }
       if (
-        input.sourceType !== undefined &&
-        !isRunSourceType(input.sourceType)
+        copiedInput.sourceType !== undefined &&
+        !isRunSourceType(copiedInput.sourceType)
       ) {
         throw new TypeError('Invalid sourceType configuration.');
       }
+      const moduleLoader = snapshotModuleLoader(copiedInput.moduleLoader);
       if (
-        input.moduleLoader !== undefined &&
-        (typeof input.moduleLoader !== 'object' ||
-          input.moduleLoader === null ||
-          typeof input.moduleLoader.load !== 'function' ||
-          (input.moduleLoader.normalize !== undefined &&
-            typeof input.moduleLoader.normalize !== 'function') ||
-          (input.moduleLoader.identity !== undefined &&
-            (typeof input.moduleLoader.identity !== 'string' ||
-              Buffer.byteLength(input.moduleLoader.identity) > 512)))
-      ) {
-        throw new TypeError('Invalid moduleLoader configuration.');
-      }
-      if (
-        input.moduleLoader !== undefined &&
-        input.continuation !== undefined &&
-        (input.moduleLoader.identity === undefined ||
-          input.moduleLoader.identity.length === 0)
+        moduleLoader !== undefined &&
+        copiedInput.continuation !== undefined &&
+        (moduleLoader.identity === undefined ||
+          moduleLoader.identity.length === 0)
       ) {
         throw new TypeError(
           'A module loader must have a non-empty identity to resume a continuation.',
         );
       }
+      if (
+        requireContinuationContext &&
+        copiedInput.continuationContext === undefined
+      ) {
+        throw new TypeError(
+          'Runner requireContinuationContext is enabled; every run() call must provide continuationContext.',
+        );
+      }
       const value = await runManaged({
-        ...copyRunInput(input),
+        ...copiedInput,
         continuationAudience,
         continuationCodec,
         continuationEnabled:
           options.continuationCodec !== undefined ||
           configuredSecret !== undefined,
         hostFunctionManifest,
+        hostFunctionSnapshot,
         hostFunctions,
         limits: {
           ...options.limits,
-          ...input.limits,
+          ...copiedInput.limits,
         },
+        ...(moduleLoader === undefined ? {} : { moduleLoader }),
+        requireContinuationContext,
+        runnerToken,
         syncHostFunctionManifest,
+        syncHostFunctionSnapshot,
         syncHostFunctions,
       });
       return value as RunResult<OUTPUT, TOKEN>;

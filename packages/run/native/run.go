@@ -40,7 +40,12 @@ func (w *worker) run() (value string, problem *failure) {
 		if !w.fastExit {
 			defer w.warmed.close()
 		}
+		if w.warmed.active == nil || *w.warmed.active != nil {
+			w.fatal = protocol()
+			panic(w.fatal)
+		}
 		*w.warmed.active = w
+		w.activeRef = w.warmed.active
 		w.module = w.warmed.module
 		w.configureVM()
 	} else {

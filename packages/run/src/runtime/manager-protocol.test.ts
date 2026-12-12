@@ -70,18 +70,35 @@ const createWorkerDouble = ({
 };
 
 const createProtocolWorker = (
-  messages: (invocationId: string) => Record<string, unknown>[],
+  messages: (
+    invocationId: string,
+    sentinel: string,
+  ) => Record<string, unknown>[],
 ): RuntimeTransport =>
   createWorkerDouble({
     postMessage: (value, emit) => {
-      const message = value as { type?: string; invocationId?: string };
-      const { invocationId } = message;
-      if (message.type !== 'run' || invocationId === undefined) {
+      const message = value as {
+        type?: string;
+        invocationId?: string;
+        sentinel?: string;
+      };
+      const { invocationId, sentinel } = message;
+      if (
+        message.type !== 'run' ||
+        invocationId === undefined ||
+        sentinel === undefined
+      ) {
         return;
       }
       queueMicrotask(() => {
-        for (const response of messages(invocationId)) {
-          emit('message', response);
+        let seq = 1;
+        for (const response of messages(invocationId, sentinel)) {
+          emit('message', {
+            frameSeq: seq,
+            sentinel,
+            ...response,
+          });
+          seq += 1;
         }
       });
     },
@@ -121,8 +138,9 @@ describe('manager protocol state machine', () => {
     setRuntimeWorkerFactoryForTest(() =>
       createWorkerDouble({
         postMessage: (value, emit) => {
-          const { invocationId, type } = value as {
+          const { invocationId, sentinel, type } = value as {
             invocationId: string;
+            sentinel: string;
             type: string;
           };
           if (type !== 'run') {
@@ -131,12 +149,19 @@ describe('manager protocol state machine', () => {
           messages.push(value);
           queueMicrotask(() => {
             emit('message', {
+              frameSeq: 1,
               invocationId,
+              sentinel,
               success: true,
               type: 'result',
               valueJson: '[1]',
             });
-            emit('message', { invocationId, type: 'ready' });
+            emit('message', {
+              frameSeq: 2,
+              invocationId,
+              sentinel,
+              type: 'ready',
+            });
           });
         },
       }),
@@ -212,6 +237,18 @@ describe('manager protocol state machine', () => {
         },
       ],
       name: 'wrong idle count',
+    },
+    {
+      message: /console output before started/u,
+      messages: (invocationId: string) => [
+        {
+          invocationId,
+          line: 'early\n',
+          stream: 'stdout',
+          type: 'console',
+        },
+      ],
+      name: 'console before started',
     },
   ])('rejects $name', async ({ messages, message }) => {
     setRuntimeWorkerFactoryForTest(() => createProtocolWorker(messages));
@@ -313,32 +350,45 @@ describe('manager protocol state machine', () => {
       const cancelled = createPromiseWithResolvers<null>();
       let emitWorker: WorkerEmit | undefined;
       let invocationId: string | undefined;
+      let sentinel: string | undefined;
       setRuntimeWorkerFactoryForTest(() =>
         createWorkerDouble({
           postMessage(value, emit) {
-            const message = value as { type?: string; invocationId?: string };
+            const message = value as {
+              type?: string;
+              invocationId?: string;
+              sentinel?: string;
+            };
             if (message.type === 'cancel') {
               cancelled.resolve(null);
               return;
             }
-            if (message.type !== 'run' || message.invocationId === undefined) {
+            if (
+              message.type !== 'run' ||
+              message.invocationId === undefined ||
+              message.sentinel === undefined
+            ) {
               return;
             }
-            ({ invocationId } = message);
+            ({ invocationId, sentinel } = message);
             emitWorker = emit;
             queueMicrotask(() => {
               emit('message', {
+                frameSeq: 1,
                 hostFunctionName: 'tools.pause',
                 inputJson: '[[]]',
                 invocationId,
                 requestId: `${invocationId}:bridge-1`,
                 requestIndex: 1,
+                sentinel,
                 type: 'host-function-request',
               });
               emit('message', {
+                frameSeq: 2,
                 invocationId,
                 requestCount: 1,
                 responseCount: 0,
+                sentinel,
                 type: 'bridge-idle',
               });
             });
@@ -377,11 +427,18 @@ describe('manager protocol state machine', () => {
           message: `JavaScript runtime failed with ${code}.`,
           name,
         },
+        frameSeq: 3,
         invocationId,
+        sentinel,
         success: false,
         type: 'result',
       });
-      emitWorker?.('message', { invocationId, type: 'ready' });
+      emitWorker?.('message', {
+        frameSeq: 4,
+        invocationId,
+        sentinel,
+        type: 'ready',
+      });
       finishEncode.resolve(null);
       await rejected;
     },
@@ -399,24 +456,33 @@ describe('manager protocol state machine', () => {
           postedMessages.push(value);
           const message = value as {
             invocationId?: string;
+            sentinel?: string;
             type?: string;
           };
-          if (message.type !== 'run' || message.invocationId === undefined) {
+          if (
+            message.type !== 'run' ||
+            message.invocationId === undefined ||
+            message.sentinel === undefined
+          ) {
             return;
           }
           queueMicrotask(() => {
             emit('message', {
+              frameSeq: 1,
               hostFunctionName: 'tools.pause',
               inputJson: '[[]]',
               invocationId: message.invocationId,
               requestId: `${message.invocationId}:bridge-1`,
               requestIndex: 1,
+              sentinel: message.sentinel,
               type: 'host-function-request',
             });
             emit('message', {
+              frameSeq: 2,
               invocationId: message.invocationId,
               requestCount: 1,
               responseCount: 0,
+              sentinel: message.sentinel,
               type: 'bridge-idle',
             });
           });
@@ -445,11 +511,13 @@ describe('manager protocol state machine', () => {
       source: 'return await tools.pause();',
     });
     await encodeStarted.promise;
-    const { invocationId } = postedMessages.find(
+    const { invocationId, sentinel } = postedMessages.find(
       value => (value as { type?: string }).type === 'run',
-    ) as { invocationId: string };
+    ) as { invocationId: string; sentinel: string };
     emitWorker?.('message', {
+      frameSeq: 3,
       invocationId,
+      sentinel,
       success: true,
       type: 'result',
       valueJson: '[null]',
@@ -458,10 +526,12 @@ describe('manager protocol state machine', () => {
     const settlementTurn = createPromiseWithResolvers<null>();
     setImmediate(() => settlementTurn.resolve(null));
     await settlementTurn.promise;
-    expect(postedMessages).not.toContainEqual({
-      invocationId,
-      type: 'cancel',
-    });
+    expect(postedMessages).not.toContainEqual(
+      expect.objectContaining({
+        invocationId,
+        type: 'cancel',
+      }),
+    );
     emitWorker?.('error', new Error('late worker failure'));
 
     await expect(result).resolves.toMatchObject({
@@ -477,19 +547,34 @@ describe('manager protocol state machine', () => {
       createWorkerDouble({
         postMessage: (value, emit) => {
           emitWorker = emit;
-          const message = value as { invocationId?: string; type?: string };
-          const { invocationId } = message;
-          if (message.type !== 'run' || invocationId === undefined) {
+          const message = value as {
+            invocationId?: string;
+            sentinel?: string;
+            type?: string;
+          };
+          const { invocationId, sentinel } = message;
+          if (
+            message.type !== 'run' ||
+            invocationId === undefined ||
+            sentinel === undefined
+          ) {
             return;
           }
           queueMicrotask(() => {
             emit('message', {
+              frameSeq: 1,
               invocationId,
+              sentinel,
               success: true,
               type: 'result',
               valueJson: '[1]',
             });
-            emit('message', { invocationId, type: 'ready' });
+            emit('message', {
+              frameSeq: 2,
+              invocationId,
+              sentinel,
+              type: 'ready',
+            });
           });
         },
         terminate,

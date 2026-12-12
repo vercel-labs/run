@@ -47,11 +47,20 @@ func (w *worker) syncRequest(kind int, name, payload string) response {
 	return m
 }
 
+func (w *worker) assertActive() {
+	if w.activeRef == nil || *w.activeRef != w {
+		w.fatal = protocol()
+		panic(w.fatal)
+	}
+}
+
 func (w *worker) normalize(base, name uint32) uint32 {
+	w.assertActive()
 	return w.moduleRequest(moduleNormalize, 0, w.cstring(name), w.cstring(base))
 }
 
 func (w *worker) load(name, outLen uint32) uint32 {
+	w.assertActive()
 	return w.moduleRequest(moduleLoad, outLen, w.cstring(name))
 }
 
@@ -117,6 +126,7 @@ func (w *worker) resetTime(ms *int64) {
 // The C trampoline owns the arguments. It takes ownership of the returned
 // handle too, so return a fresh promise or a fresh undefined reference.
 func (w *worker) hostCall(p, n, _, argc, argv uint32) uint32 {
+	w.assertActive()
 	callback := string(w.read(p, n))
 	if strings.HasPrefix(callback, "console.") {
 		w.console(callback, argc, argv)
@@ -165,6 +175,10 @@ func (w *worker) hostCall(p, n, _, argc, argv uint32) uint32 {
 	}
 	w.requests++
 	id := fmt.Sprintf("%s:bridge-%d", w.InvocationID, w.requests-w.sequence)
+	if _, exists := w.pending[id]; exists {
+		w.fatal = protocol()
+		panic(w.fatal)
+	}
 	w.pending[id] = deferred{w.ptr(uint32(out)), w.ptr(uint32(out + 4))}
 	w.send("host-function-request", fields{"hostFunctionName": wireString(name), "inputJson": wireString(input), "requestId": id, "requestIndex": w.requests})
 	return uint32(promise)

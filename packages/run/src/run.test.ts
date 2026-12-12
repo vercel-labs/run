@@ -207,7 +207,7 @@ describe('run', () => {
     });
   });
 
-  it('keeps host function context active after abort while the host function is pending', async () => {
+  it('deactivates host function context immediately after abort even while the host function is pending', async () => {
     const abortController = new AbortController();
     const hostFunctionStarted = createPromiseWithResolvers<null>();
     const detachedGate = createPromiseWithResolvers<null>();
@@ -238,8 +238,8 @@ describe('run', () => {
     await expect(execution).rejects.toMatchObject({ code: 'RUN_ABORTED' });
     detachedGate.resolve(null);
     await expect(detachedContext.promise).resolves.toMatchObject({
-      abortSignal: { aborted: true },
-      hostFunctionName: 'tools.wait',
+      message:
+        'getHostFunctionContext() can only be called while executing a host function.',
     });
   });
 
@@ -308,12 +308,12 @@ describe('run', () => {
     },
   );
 
-  it('rechecks that a host function is a function at invocation time', async () => {
+  it('snapshots host functions at run() entry so mid-run mutations cannot alter dispatch', async () => {
     const group = {
       mutate: () => {
         (group as Record<string, unknown>).target = 'not a function';
       },
-      target: () => 'should not run',
+      target: () => 'snapshot-preserved',
     };
 
     await expect(
@@ -321,7 +321,7 @@ describe('run', () => {
         hostFunctions: { tools: group },
         source: 'await tools.mutate(); return await tools.target();',
       }),
-    ).rejects.toMatchObject({ code: 'RUN_HOST_FUNCTION_ERROR' });
+    ).resolves.toEqual({ status: 'completed', value: 'snapshot-preserved' });
   });
 
   it('rejects reserved guest namespaces', async () => {

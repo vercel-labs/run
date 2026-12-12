@@ -14,6 +14,7 @@ func TestConsoleSurrogateWithinBudget(t *testing.T) {
 		Type string
 		Line jsString
 	}
+	s.inSeq++
 	if err := frame(s.stdout, &msg); err != nil || msg.Type != "console" || msg.Line != "\xed\xa0\x80\n" {
 		t.Fatalf("console line: got %q, %v", msg.Line, err)
 	}

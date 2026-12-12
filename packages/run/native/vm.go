@@ -77,11 +77,32 @@ func instantiatePrewarmed(ctx context.Context, cache wazero.CompilationCache) (*
 	}
 	if _, err := r.NewHostModuleBuilder("env").
 		NewFunctionBuilder().WithFunc(func(uint32, uint32) uint32 { return 0 }).Export("host_get_timezone_offset").
-		NewFunctionBuilder().WithFunc(func() uint32 { active.check(); return 0 }).Export("host_interrupt").
+		NewFunctionBuilder().WithFunc(func() uint32 {
+		if active == nil {
+			panic(protocol())
+		}
+		active.check()
+		return 0
+	}).Export("host_interrupt").
 		NewFunctionBuilder().WithFunc(func(uint32, uint32, uint32) {}).Export("host_promise_rejection").
-		NewFunctionBuilder().WithFunc(func(base, name uint32) uint32 { return active.normalize(base, name) }).Export("host_module_normalize").
-		NewFunctionBuilder().WithFunc(func(name, outLen uint32) uint32 { return active.load(name, outLen) }).Export("host_module_load").
-		NewFunctionBuilder().WithFunc(func(p, n, thisArg, argc, argv uint32) uint32 { return active.hostCall(p, n, thisArg, argc, argv) }).Export("host_call").
+		NewFunctionBuilder().WithFunc(func(base, name uint32) uint32 {
+		if active == nil {
+			panic(protocol())
+		}
+		return active.normalize(base, name)
+	}).Export("host_module_normalize").
+		NewFunctionBuilder().WithFunc(func(name, outLen uint32) uint32 {
+		if active == nil {
+			panic(protocol())
+		}
+		return active.load(name, outLen)
+	}).Export("host_module_load").
+		NewFunctionBuilder().WithFunc(func(p, n, thisArg, argc, argv uint32) uint32 {
+		if active == nil {
+			panic(protocol())
+		}
+		return active.hostCall(p, n, thisArg, argc, argv)
+	}).Export("host_call").
 		Instantiate(ctx); err != nil {
 		return nil, err
 	}
@@ -146,6 +167,8 @@ func (w *worker) configureVM() {
 }
 
 func (w *worker) init(r wazero.Runtime) {
+	self := w
+	w.activeRef = &self
 	ctx := w.ctx
 	_, err := wasi_snapshot_preview1.Instantiate(ctx, r)
 	must(err)

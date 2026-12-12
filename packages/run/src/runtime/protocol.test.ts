@@ -5,6 +5,8 @@ import {
   assertWorkerToMainMessage,
 } from './protocol-validation.js';
 
+const TEST_SENTINEL = '0123456789abcdef0123456789abcdef';
+
 const WORKER_OPTIONS = {
   cpuTimeoutMs: 1000,
   executionTimeoutMs: 950,
@@ -25,10 +27,12 @@ const DETERMINISM = {
 const createRunMessage = (invocationId: string) => ({
   bridgeRequestAccounting: 'attempts',
   determinism: DETERMINISM,
+  frameSeq: 1,
   hostFunctionNamespaces: ['tools'],
   invocationId,
   moduleLoader: false,
   options: WORKER_OPTIONS,
+  sentinel: TEST_SENTINEL,
   source: 'return await tools.echo({ value: 1 });',
   sourceType: 'function-body',
   syncHostFunctionNamespaces: [],
@@ -62,12 +66,31 @@ describe('worker protocol hardening', () => {
     { type: 'unknown' },
     { ...createRunMessage('invocation-a'), extra: true },
     { ...createRunMessage('invocation-a'), invocationId: '' },
+    { ...createRunMessage('invocation-a'), sentinel: 'not-hex' },
+    {
+      ...createRunMessage('invocation-a'),
+      sentinel: TEST_SENTINEL.toUpperCase(),
+    },
+    { ...createRunMessage('invocation-a'), frameSeq: 0 },
+    { ...createRunMessage('invocation-a'), frameSeq: 2 },
     {
       ...createRunMessage('invocation-a'),
       bridgeRequestAccounting: 'unlimited',
     },
-    { extra: true, invocationId: '', type: 'cancel' },
-    { invocationId: '', type: 'cancel' },
+    {
+      extra: true,
+      frameSeq: 2,
+      invocationId: '',
+      sentinel: TEST_SENTINEL,
+      type: 'cancel',
+    },
+    { frameSeq: 2, invocationId: '', sentinel: TEST_SENTINEL, type: 'cancel' },
+    {
+      frameSeq: 0,
+      invocationId: 'invocation-a',
+      sentinel: TEST_SENTINEL,
+      type: 'cancel',
+    },
     {
       ...createRunMessage('invocation-a'),
       hostFunctionNamespaces: ['tools', 'tools'],
@@ -81,8 +104,11 @@ describe('worker protocol hardening', () => {
       options: { ...WORKER_OPTIONS, cpuTimeoutMs: 0 },
     },
     {
+      dateNowMs: DETERMINISM.dateNowMs,
+      frameSeq: 2,
       invocationId: 'invocation-a',
       requestId: 'request-a',
+      sentinel: TEST_SENTINEL,
       success: true,
       type: 'bridge-response',
       valueJson: '',
@@ -97,27 +123,63 @@ describe('worker protocol hardening', () => {
     null,
     {},
     { type: 'unknown' },
-    { extra: true, invocationId: 'run-1', type: 'ready' },
-    { extra: true, invocationId: 'run-1', type: 'started' },
-    { invocationId: '', type: 'started' },
     {
+      extra: true,
+      frameSeq: 1,
+      invocationId: 'run-1',
+      sentinel: TEST_SENTINEL,
+      type: 'ready',
+    },
+    {
+      extra: true,
+      frameSeq: 1,
+      invocationId: 'run-1',
+      sentinel: TEST_SENTINEL,
+      type: 'started',
+    },
+    { frameSeq: 1, invocationId: '', sentinel: TEST_SENTINEL, type: 'started' },
+    {
+      frameSeq: 0,
+      invocationId: 'run-1',
+      sentinel: TEST_SENTINEL,
+      type: 'started',
+    },
+    {
+      frameSeq: 1,
+      invocationId: 'run-1',
+      sentinel: 'bad',
+      type: 'started',
+    },
+    {
+      frameSeq: 1,
       invocationId: 'run-1',
       requestCount: -1,
       responseCount: 0,
+      sentinel: TEST_SENTINEL,
       type: 'bridge-idle',
     },
     {
+      frameSeq: 1,
       hostFunctionName: '',
       inputJson: '[]',
       invocationId: 'run-1',
       requestId: 'request-1',
       requestIndex: 1,
+      sentinel: TEST_SENTINEL,
       type: 'host-function-request',
     },
-    { invocationId: 'run-1', success: true, type: 'result' },
+    {
+      frameSeq: 1,
+      invocationId: 'run-1',
+      sentinel: TEST_SENTINEL,
+      success: true,
+      type: 'result',
+    },
     {
       error: { message: 'failure', name: 'Error', unexpected: true },
+      frameSeq: 1,
       invocationId: 'run-1',
+      sentinel: TEST_SENTINEL,
       success: false,
       type: 'result',
     },
@@ -137,7 +199,9 @@ describe('worker protocol hardening', () => {
   });
 
   const syncRequest = {
+    frameSeq: 1,
     invocationId: 'run-1',
+    sentinel: TEST_SENTINEL,
     kind: 1,
     name: 'tools.echo',
     payload: '[[1],"é"]',
@@ -153,7 +217,9 @@ describe('worker protocol hardening', () => {
     {
       hostFunctionName: syncRequest.name,
       inputJson: syncRequest.payload,
+      frameSeq: 1,
       invocationId: 'run-1',
+      sentinel: TEST_SENTINEL,
       requestId: 'request-1',
       requestIndex: 1,
       type: 'host-function-request',
@@ -176,7 +242,9 @@ describe('worker protocol hardening', () => {
     'counts the newline in the %s UTF-8 byte limit',
     stream => {
       const message = {
+        frameSeq: 1,
         invocationId: 'run-1',
+        sentinel: TEST_SENTINEL,
         line: 'é\n',
         stream,
         type: 'console',
@@ -266,8 +334,10 @@ describe('worker protocol hardening', () => {
       {
         direction: 'main',
         value: {
+          frameSeq: 2,
           invocationId: 'run-a',
           payload: '[42]',
+          sentinel: TEST_SENTINEL,
           sequence: 1,
           success: true,
           type: 'sync-response',
@@ -276,44 +346,73 @@ describe('worker protocol hardening', () => {
       {
         direction: 'worker',
         value: {
+          frameSeq: 2,
           invocationId: 'run-a',
           line: 'ok\n',
+          sentinel: TEST_SENTINEL,
           stream: 'stdout',
           type: 'console',
         },
       },
-      { direction: 'main', value: { invocationId: 'run-a', type: 'cancel' } },
+      {
+        direction: 'main',
+        value: {
+          frameSeq: 2,
+          invocationId: 'run-a',
+          sentinel: TEST_SENTINEL,
+          type: 'cancel',
+        },
+      },
       {
         direction: 'main',
         value: {
           dateNowMs: DETERMINISM.dateNowMs,
+          frameSeq: 2,
           invocationId: 'run-a',
           requestId: 'request-a',
+          sentinel: TEST_SENTINEL,
           success: true,
           type: 'bridge-response',
           valueJson: 'null',
         },
       },
-      { direction: 'worker', value: { invocationId: 'run-a', type: 'ready' } },
       {
         direction: 'worker',
-        value: { invocationId: 'run-a', type: 'started' },
+        value: {
+          frameSeq: 3,
+          invocationId: 'run-a',
+          sentinel: TEST_SENTINEL,
+          type: 'ready',
+        },
       },
       {
         direction: 'worker',
         value: {
+          frameSeq: 1,
+          invocationId: 'run-a',
+          sentinel: TEST_SENTINEL,
+          type: 'started',
+        },
+      },
+      {
+        direction: 'worker',
+        value: {
+          frameSeq: 2,
           hostFunctionName: 'tools.echo',
           inputJson: 'null',
           invocationId: 'run-a',
           requestId: 'request-a',
           requestIndex: 1,
+          sentinel: TEST_SENTINEL,
           type: 'host-function-request',
         },
       },
       {
         direction: 'worker',
         value: {
+          frameSeq: 2,
           invocationId: 'run-a',
+          sentinel: TEST_SENTINEL,
           success: true,
           type: 'result',
           valueJson: 'null',

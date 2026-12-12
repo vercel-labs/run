@@ -118,6 +118,11 @@ export interface RunnerOptions<TOKEN = string> {
   continuationCodec?: ContinuationCodec<TOKEN>;
   /** Authenticated application/endpoint audience for every continuation. */
   continuationAudience?: string;
+  /**
+   * When `true`, every invocation on this runner must provide a non-undefined
+   * `continuationContext` (for example, a tenant or principal identifier).
+   */
+  requireContinuationContext?: boolean;
 }
 
 /** How the entry source is evaluated. */
@@ -316,14 +321,24 @@ export interface Runner<TOKEN = unknown> {
 /** @internal */
 export interface InternalRunInput extends RunInput<unknown> {
   reserveWorkers: number;
+  runnerToken: symbol;
   hostFunctions: HostFunctions;
   hostFunctionManifest: HostFunctionManifest;
+  hostFunctionSnapshot: ReadonlyMap<
+    string,
+    (...args: unknown[]) => unknown | Promise<unknown>
+  >;
   syncHostFunctions: SyncHostFunctions;
   syncHostFunctionManifest: HostFunctionManifest;
+  syncHostFunctionSnapshot: ReadonlyMap<
+    string,
+    (...args: unknown[]) => unknown | Promise<unknown>
+  >;
   limits: RunLimits;
   continuationCodec: ContinuationCodec;
   continuationEnabled: boolean;
   continuationAudience: string;
+  requireContinuationContext: boolean;
 }
 
 /** @internal */

@@ -9,12 +9,16 @@ import {
 } from './process-worker.js';
 import { assertWorkerToMainMessage } from './protocol-validation.js';
 
+const TEST_SENTINEL = '0123456789abcdef0123456789abcdef';
+
 const request = {
+  frameSeq: 2,
   invocationId: 'run-1',
   kind: 1,
   name: 'tools.echo',
   payload: '["é🌑"]',
   requestIndex: 2,
+  sentinel: TEST_SENTINEL,
   sequence: 1,
   type: 'sync-request',
 };
@@ -23,8 +27,10 @@ describe('standalone process transport', () => {
   it('handles every split of two coalesced messages including multibyte text', () => {
     const response = {
       dateNowMs: Number.MAX_SAFE_INTEGER,
+      frameSeq: 2,
       invocationId: 'run-1',
       payload: '[42]',
+      sentinel: TEST_SENTINEL,
       sequence: 1,
       success: true,
       type: 'sync-response',
@@ -115,6 +121,8 @@ describe('standalone process transport', () => {
       { requestIndex: -1 },
       { payload: null },
       { name: 'é'.repeat(513) },
+      { sentinel: 'short' },
+      { frameSeq: 0 },
       { extra: true },
     ]) {
       expect(() =>

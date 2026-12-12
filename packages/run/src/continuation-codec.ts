@@ -105,7 +105,8 @@ const verifySignature = (
     const expected = Buffer.from(sign(body, secret), 'base64url');
     const sameLength = received.byteLength === expected.byteLength;
     const candidate = sameLength ? received : Buffer.alloc(expected.byteLength);
-    valid = timingSafeEqual(candidate, expected) || valid;
+    const equal = timingSafeEqual(candidate, expected);
+    valid = (sameLength && equal) || valid;
   }
   return valid;
 };

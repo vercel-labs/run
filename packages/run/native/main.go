@@ -10,7 +10,9 @@ import (
 	"io"
 	"os"
 	"runtime/debug"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -25,10 +27,11 @@ var sourceDigest = "dev"
 
 type fields map[string]any
 type runMessage struct {
-	Type, InvocationID, SourceType, BridgeRequestAccounting string
-	WrappedSource                                           jsString
-	HostFunctionNamespaces, SyncHostFunctionNamespaces      []string
-	Determinism                                             struct {
+	Type, InvocationID, Sentinel, SourceType, BridgeRequestAccounting string
+	FrameSeq                                                          int
+	WrappedSource                                                     jsString
+	HostFunctionNamespaces, SyncHostFunctionNamespaces                []string
+	Determinism                                                       struct {
 		DateNowMs  int64
 		RandomSeed string
 	}
@@ -41,20 +44,38 @@ type runMessage struct {
 }
 
 type serveConfig struct {
-	cacheDir  string
-	interpret bool
-	sandboxed bool
-	fastExit  bool
+	cacheDir       string
+	interpret      bool
+	sandboxed      bool
+	fastExit       bool
+	enforceOneShot bool
+	oneShotGuard   *atomic.Bool
 }
 
+var processServed atomic.Bool
+
 type response struct {
-	wireBytes                     int
-	Type, InvocationID, RequestID string
-	Sequence                      int
-	Success                       *bool
-	DateNowMs                     *int64
-	Payload, ValueJSON            *jsString
-	Error                         *failure
+	wireBytes                               int
+	Type, InvocationID, Sentinel, RequestID string
+	FrameSeq                                int
+	Sequence                                int
+	Success                                 *bool
+	DateNowMs                               *int64
+	Payload, ValueJSON                      *jsString
+	Error                                   *failure
+}
+
+func isWireSentinel(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 type failure struct {
@@ -93,7 +114,16 @@ func frame(r io.Reader, dest any) error {
 	if m, ok := dest.(*response); ok {
 		m.wireBytes = int(n) + 4
 	}
-	return json.Unmarshal(b, dest)
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dest); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("trailing data in frame")
+	}
+	return nil
 }
 
 func encode(value any) []byte {
@@ -143,8 +173,22 @@ func stringFitsFrame(envelopeBytes int, value string) bool {
 	return remaining >= 0
 }
 
+func (w *worker) nextOutSeq() int {
+	if w.outSeq <= 0 {
+		return 1
+	}
+	return w.outSeq
+}
+
 func (w *worker) resultFits(value string) bool {
-	envelope := len(encode(fields{"type": "result", "invocationId": w.InvocationID, "success": true, "valueJson": ""}))
+	envelope := len(encode(fields{
+		"type":         "result",
+		"invocationId": w.InvocationID,
+		"sentinel":     w.Sentinel,
+		"frameSeq":     w.nextOutSeq(),
+		"success":      true,
+		"valueJson":    "",
+	}))
 	return stringFitsFrame(envelope, value)
 }
 
@@ -152,6 +196,8 @@ func (w *worker) syncRequestFits(kind int, name, payload string) bool {
 	envelope := len(encode(fields{
 		"type":         "sync-request",
 		"invocationId": w.InvocationID,
+		"sentinel":     w.Sentinel,
+		"frameSeq":     w.nextOutSeq(),
 		"sequence":     w.sequence + 1,
 		"requestIndex": w.requests + 1,
 		"kind":         kind,
@@ -167,6 +213,8 @@ func (w *worker) hostRequestFits(name, input string) bool {
 	envelope := len(encode(fields{
 		"type":             "host-function-request",
 		"invocationId":     w.InvocationID,
+		"sentinel":         w.Sentinel,
+		"frameSeq":         w.nextOutSeq(),
 		"hostFunctionName": wireString(name),
 		"inputJson":        "",
 		"requestId":        id,
@@ -187,8 +235,12 @@ func (w *worker) sendFrame(kind string, msg fields) error {
 	if msg == nil {
 		msg = fields{}
 	}
+	seq := w.nextOutSeq()
+	w.outSeq = seq + 1
 	msg["type"] = kind
 	msg["invocationId"] = w.InvocationID
+	msg["sentinel"] = w.Sentinel
+	msg["frameSeq"] = seq
 	b := encode(msg)
 	if len(b) > maxFrame {
 		return errProtocol
@@ -221,6 +273,7 @@ func (w *worker) send(kind string, msg fields) {
 // Only the interpreter goroutine touches guest memory and request accounting.
 // Cancellation must also reach a worker busy in Wasm or blocked on a sync call.
 func (w *worker) readResponses(r io.Reader, cancel context.CancelCauseFunc) {
+	expectedHostSeq := 2
 	for {
 		var m response
 		err := frame(r, &m)
@@ -228,16 +281,22 @@ func (w *worker) readResponses(r io.Reader, cancel context.CancelCauseFunc) {
 			cancel(context.Canceled)
 			return
 		}
-		if err != nil || m.InvocationID != w.InvocationID {
+		if err != nil || m.InvocationID != w.InvocationID || m.Sentinel != w.Sentinel || m.FrameSeq != expectedHostSeq {
 			cancel(errProtocol)
 			return
 		}
+		expectedHostSeq++
 		switch m.Type {
 		case "cancel":
+			if m.RequestID != "" || m.Sequence != 0 || m.Success != nil || m.DateNowMs != nil || m.Payload != nil || m.ValueJSON != nil || m.Error != nil {
+				cancel(errProtocol)
+				return
+			}
 			cancel(context.Canceled)
 			return
 		case "sync-response", "bridge-response":
 			if m.Success == nil || (!*m.Success && m.Error == nil) ||
+				(m.DateNowMs != nil && *m.DateNowMs < 0) ||
 				(m.Type == "sync-response" && (*m.Success && m.Payload == nil || m.Sequence < 1)) ||
 				(m.Type == "bridge-response" && (*m.Success && m.ValueJSON == nil || m.RequestID == "" || m.DateNowMs == nil)) {
 				cancel(errProtocol)
@@ -286,6 +345,15 @@ func precompile(cacheDir string) error {
 }
 
 func serve(r io.Reader, out io.Writer, cfg serveConfig) error {
+	if cfg.enforceOneShot {
+		guard := cfg.oneShotGuard
+		if guard == nil {
+			guard = &processServed
+		}
+		if !guard.CompareAndSwap(false, true) {
+			return errProtocol
+		}
+	}
 	// Pre-load the AOT cache and instantiate the pristine Wizer snapshot while
 	// waiting for the single run frame (enables zero-overhead standby processes).
 	var warmed *prewarmed
@@ -313,6 +381,7 @@ func serve(r io.Reader, out io.Writer, cfg serveConfig) error {
 	}
 	o := m.Options
 	if m.Type != "run" || m.InvocationID == "" || len(m.InvocationID) > 512 ||
+		!isWireSentinel(m.Sentinel) || m.FrameSeq != 1 || m.Determinism.DateNowMs < 0 ||
 		(m.SourceType != "module" && m.SourceType != "function-body") ||
 		(m.BridgeRequestAccounting != "admitted" && m.BridgeRequestAccounting != "attempts") {
 		return errProtocol
@@ -342,11 +411,21 @@ func serve(r io.Reader, out io.Writer, cfg serveConfig) error {
 		ctx:           ctx,
 		cancel:        cancel,
 		pending:       make(map[string]deferred),
+		seenResponses: make(map[string]struct{}),
+		outSeq:        1,
 		consoleBudget: o.MaxConsoleOutputBytes,
 	}
 	warmed = nil
 	go w.readResponses(r, cancel)
 	value, problem := w.run()
+	w.mu.Lock()
+	unconsumed := len(w.queued) != 0 || w.syncReply != nil
+	unsolicited := len(w.queued) > len(w.pending) || w.syncReply != nil
+	protocolFault := context.Cause(w.ctx) == errProtocol
+	w.mu.Unlock()
+	if protocolFault || unsolicited || (problem == nil && unconsumed) {
+		problem = protocol()
+	}
 	if problem != nil {
 		if len(encode(problem)) > 64<<10 {
 			problem.Stack = ""
@@ -369,7 +448,7 @@ func serve(r io.Reader, out io.Writer, cfg serveConfig) error {
 }
 
 func main() {
-	cfg := serveConfig{sandboxed: true, fastExit: true}
+	cfg := serveConfig{sandboxed: true, fastExit: true, enforceOneShot: true}
 	args := os.Args[1:]
 	if len(args) >= 1 && args[0] == "--jail" {
 		os.Exit(runWindowsJail(args[1:]))
@@ -422,18 +501,22 @@ type worker struct {
 	sandboxed bool
 	fastExit  bool
 	warmed    *prewarmed
+	activeRef **worker
 
 	// Reading stdin must never wait for guest progress: EOF or cancellation
 	// can arrive behind a response while the guest is spinning. Only the
 	// calling goroutine can resume Wasm; the reader fills this bounded inbox.
-	mu          sync.Mutex
-	wake        chan struct{}
-	queued      []response
-	queuedBytes int
-	syncReply   *response
+	mu            sync.Mutex
+	wake          chan struct{}
+	queued        []response
+	queuedBytes   int
+	syncReply     *response
+	seenResponses map[string]struct{}
+	lastSyncSeq   int
 
 	pending map[string]deferred
 
+	outSeq                                  int
 	attempts, requests, responses, sequence int
 	consoleBudget                           int
 
@@ -519,17 +602,28 @@ func (w *worker) enqueue(m response) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if m.Type == "sync-response" {
-		if w.syncReply != nil {
+		if w.syncReply != nil || m.Sequence != w.lastSyncSeq+1 {
 			return errProtocol
 		}
+		w.lastSyncSeq = m.Sequence
 		w.syncReply = &m
 	} else {
+		if !strings.HasPrefix(m.RequestID, w.InvocationID+":bridge-") {
+			return errProtocol
+		}
+		if w.seenResponses == nil {
+			w.seenResponses = make(map[string]struct{})
+		}
+		if _, dup := w.seenResponses[m.RequestID]; dup {
+			return errProtocol
+		}
 		if len(w.queued) >= w.Options.MaxBridgeRequests {
 			return errProtocol
 		}
 		if m.wireBytes > maxFrame-w.queuedBytes {
 			return errQueue
 		}
+		w.seenResponses[m.RequestID] = struct{}{}
 		w.queuedBytes += m.wireBytes
 		w.queued = append(w.queued, m)
 	}
