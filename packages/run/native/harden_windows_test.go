@@ -58,9 +58,11 @@ func TestWindowsJailContainmentChild(t *testing.T) {
 	if *windowsJailWriteTarget == "" {
 		t.Skip("invoked only as jailed child by TestWindowsJailContainment")
 	}
-	// 1. Environment must be empty (no leaked host secrets or LOCALAPPDATA).
-	if env := os.Environ(); len(env) != 0 {
-		t.Fatalf("expected empty environment inside Windows AppContainer jail, got %v", env)
+	// 1. Environment must not inherit host secrets (at most LOCALAPPDATA for AppContainer init).
+	for _, entry := range os.Environ() {
+		if len(entry) < 13 || (entry[:13] != "LOCALAPPDATA=" && entry[:13] != "LocalAppData=") {
+			t.Fatalf("unexpected inherited environment variable inside Windows AppContainer jail: %q", entry)
+		}
 	}
 	if err := hardenProcess(); err != nil {
 		t.Fatalf("hardenProcess inside windows jail failed: %v", err)

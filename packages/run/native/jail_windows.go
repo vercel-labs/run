@@ -533,7 +533,18 @@ func spawnJailedWindowsChild(exe string, childArgs []string, cacheDir string, is
 	if err != nil {
 		return 1, err
 	}
-	emptyEnv := [2]uint16{0, 0}
+	// Windows CreateProcessW(AppContainer) requires LOCALAPPDATA in the child
+	// environment block (error 203 ERROR_ENVVAR_NOT_FOUND otherwise) so it can
+	// rewrite it to the AppContainer's isolated package directory. All other
+	// host environment variables remain stripped.
+	envBlock := []uint16{0, 0}
+	if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
+		u, uErr := syscall.UTF16FromString("LOCALAPPDATA=" + localAppData)
+		if uErr != nil {
+			return 1, uErr
+		}
+		envBlock = append(u, 0)
+	}
 
 	var pi syscall.ProcessInformation
 	inheritFlag := uintptr(0)
@@ -548,7 +559,7 @@ func spawnJailedWindowsChild(exe string, childArgs []string, cacheDir string, is
 		0,
 		inheritFlag,
 		flags,
-		uintptr(unsafe.Pointer(&emptyEnv[0])),
+		uintptr(unsafe.Pointer(&envBlock[0])),
 		uintptr(unsafe.Pointer(cwdUTF16)),
 		uintptr(unsafe.Pointer(&siEx.StartupInfo)),
 		uintptr(unsafe.Pointer(&pi)),
@@ -557,7 +568,7 @@ func spawnJailedWindowsChild(exe string, childArgs []string, cacheDir string, is
 	runtime.KeepAlive(mitigation)
 	runtime.KeepAlive(inheritHandles)
 	runtime.KeepAlive(attrBuf)
-	runtime.KeepAlive(emptyEnv)
+	runtime.KeepAlive(envBlock)
 	if r1 == 0 {
 		return 1, fmt.Errorf("CreateProcessW(AppContainer): %w", callErr)
 	}
