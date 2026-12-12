@@ -127,6 +127,24 @@ func TestWindowsJailContainment(t *testing.T) {
 		t.Fatalf("spawnJailedWindowsChild failed: %v", err)
 	}
 	if code != 0 {
+		probes := []struct {
+			name string
+			mod  func(*windowsJailOptions)
+		}{
+			{"no-token", func(o *windowsJailOptions) { o.useRestrictedToken = false }},
+			{"no-lowil", func(o *windowsJailOptions) { o.integritySID = "" }},
+			{"no-lua", func(o *windowsJailOptions) { o.useLuaToken = false }},
+			{"no-lua-no-lowil", func(o *windowsJailOptions) { o.useLuaToken = false; o.integritySID = "" }},
+			{"no-win32k-create", func(o *windowsJailOptions) { o.useWin32kAtCreate = false }},
+			{"no-uilimit", func(o *windowsJailOptions) { o.useUILimit = false }},
+			{"with-systemroot", func(o *windowsJailOptions) { o.includeSystemRoot = true }},
+		}
+		for _, p := range probes {
+			o := defaultWindowsJailOptions(false, false, false)
+			p.mod(&o)
+			pc, pe := spawnJailedWindowsChildWithOptions(os.Args[0], []string{"-test.run=^TestWindowsJailContainmentChild$"}, o)
+			t.Logf("probe %-18s => code=%d (0x%08x) err=%v", p.name, pc, uint32(pc), pe)
+		}
 		t.Fatalf("jailed Windows child failed with exit code %d (0x%08x)", code, uint32(code))
 	}
 }
