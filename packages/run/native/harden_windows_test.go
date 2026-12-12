@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -58,9 +59,13 @@ func TestWindowsJailContainmentChild(t *testing.T) {
 	if *windowsJailWriteTarget == "" {
 		t.Skip("invoked only as jailed child by TestWindowsJailContainment")
 	}
-	// 1. Environment must not inherit host secrets (at most LOCALAPPDATA for AppContainer init).
+	// 1. Environment must not inherit host secrets — only Windows-synthesized
+	// AppContainer vars (LOCALAPPDATA, TEMP, TMP) pointing into the isolated AC dir.
 	for _, entry := range os.Environ() {
-		if len(entry) < 13 || (entry[:13] != "LOCALAPPDATA=" && entry[:13] != "LocalAppData=") {
+		key, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case "LOCALAPPDATA", "TEMP", "TMP":
+		default:
 			t.Fatalf("unexpected inherited environment variable inside Windows AppContainer jail: %q", entry)
 		}
 	}
