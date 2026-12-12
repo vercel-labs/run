@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { goToolchain } from './go-toolchain.mjs';
 import { root, targets, wasm } from './native-targets.mjs';
 
 const selected = process.argv.includes('--host')
@@ -17,9 +18,10 @@ if (selected.length === 0) {
 const cwd = join(root, 'native');
 mkdirSync(join(root, 'dist/bin'), { recursive: true });
 writeFileSync(join(cwd, 'quickjs.wasm'), wasm);
+const go = goToolchain();
 for (const { goarch, goos, output } of selected) {
   execFileSync(
-    'go',
+    go,
     [
       'build',
       '-mod=readonly',

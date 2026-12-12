@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { accessSync, constants, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildGuestSerdeSource } from './build-runtime-sources.mjs';
+import { goToolchain } from './go-toolchain.mjs';
 import { root, targets, wasm } from './native-targets.mjs';
 
 if (
@@ -18,12 +19,13 @@ if (
 ) {
   throw new Error('Missing or stale guest serde bundle.');
 }
+const go = goToolchain();
 for (const { goos, goarch, output } of targets) {
   accessSync(output, constants.X_OK);
   if (!readFileSync(output).includes(wasm)) {
     throw new Error(`Missing embedded QuickJS WASM in ${output}.`);
   }
-  const metadata = execFileSync('go', ['version', '-m', output], {
+  const metadata = execFileSync(go, ['version', '-m', output], {
     encoding: 'utf8',
   });
   if (!metadata.includes('dep\tgithub.com/tetratelabs/wazero\tv1.10.1\t')) {

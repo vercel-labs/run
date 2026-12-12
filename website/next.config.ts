@@ -8,6 +8,12 @@ const repoRoot = resolve(packageRoot, '..');
 const withMDX = createMDX();
 
 const nextConfig: NextConfig = {
+  // Resolve the executable relative to the installed package, not a Next chunk.
+  serverExternalPackages: ['run'],
+  outputFileTracingRoot: repoRoot,
+  outputFileTracingIncludes: {
+    '/api/run': ['../packages/run/dist/bin/run-linux-*'],
+  },
   turbopack: {
     root: repoRoot,
   },
