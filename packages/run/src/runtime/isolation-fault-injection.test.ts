@@ -124,7 +124,7 @@ describe('cross-invocation isolation fault injection', () => {
     // Real run: verify wireSentinel is never exposed on HostFunctionContext or guest globalThis.
     setRuntimeWorkerFactoryForTest(undefined);
     let observedContextKeys: string[] = [];
-    const clean = await run({
+    const clean = await run<{ contextKeys: string[]; guestGlobals: string[] }>({
       hostFunctions: {
         tools: {
           inspect: () => {
@@ -134,9 +134,18 @@ describe('cross-invocation isolation fault injection', () => {
           },
         },
       },
-      source: 'return await tools.inspect();',
+      source: `
+        const contextKeys = await tools.inspect();
+        const guestGlobals = Object.getOwnPropertyNames(globalThis);
+        return { contextKeys, guestGlobals };
+      `,
     });
     expect(clean.status).toBe('completed');
+    if (clean.status === 'completed') {
+      expect(clean.value.guestGlobals).not.toContain('sentinel');
+      expect(clean.value.guestGlobals).not.toContain('wireSentinel');
+      expect(clean.value.guestGlobals).not.toContain('__runSentinel');
+    }
     expect(observedContextKeys).not.toContain('sentinel');
     expect(observedContextKeys).not.toContain('wireSentinel');
     expect(observedContextKeys).not.toContain('token');
@@ -718,14 +727,31 @@ describe('cross-invocation isolation fault injection', () => {
     };
     const source = 'return await tools.pause();';
 
-    // 1. Missing continuationContext is rejected up front.
-    await expect(runner.run({ hostFunctions, source })).rejects.toThrow(
-      /requireContinuationContext/u,
-    );
+    // 1. Missing or degenerate continuationContext values are rejected up front.
+    for (const badContext of [
+      undefined,
+      null,
+      '',
+      {},
+      [],
+      { tenantId: undefined },
+      { tenantId: null },
+      { nested: { tenantId: undefined } },
+    ]) {
+      await expect(
+        runner.run({
+          ...(badContext === undefined
+            ? {}
+            : { continuationContext: badContext }),
+          hostFunctions,
+          source,
+        }),
+      ).rejects.toThrow(/requireContinuationContext/u);
+    }
 
-    // 2. Tenant A creates a continuation bound to tenant-a.
+    // 2. Tenant A creates a continuation bound to tenant-a with multi-key context.
     const interrupted = await runner.run({
-      continuationContext: { tenantId: 'tenant-a' },
+      continuationContext: { region: 'us-east', tenantId: 'tenant-a' },
       hostFunctions,
       source,
     });
@@ -734,6 +760,19 @@ describe('cross-invocation isolation fault injection', () => {
       throw new Error('Expected interruption');
     }
     const interruptionId = interrupted.interruptions[0]?.id ?? '';
+
+    // 2b. Reordered object keys in continuationContext resume cleanly (canonicalized hash).
+    const canonicalResumed = await runner.run({
+      continuation: interrupted.continuation,
+      continuationContext: { region: 'us-east', tenantId: 'tenant-a' },
+      hostFunctions,
+      resolutions: [{ interruptionId, value: 'ok-canonical' }],
+      source,
+    });
+    expect(canonicalResumed).toEqual({
+      status: 'completed',
+      value: 'ok-canonical',
+    });
 
     // 3. Replaying Tenant A's continuation without continuationContext fails.
     await expect(
@@ -749,7 +788,7 @@ describe('cross-invocation isolation fault injection', () => {
     await expect(
       runner.run({
         continuation: interrupted.continuation,
-        continuationContext: { tenantId: 'tenant-b' },
+        continuationContext: { region: 'us-east', tenantId: 'tenant-b' },
         hostFunctions,
         resolutions: [{ interruptionId, value: 'stolen' }],
         source,
@@ -760,11 +799,274 @@ describe('cross-invocation isolation fault injection', () => {
     await expect(
       runner.run({
         continuation: interrupted.continuation,
-        continuationContext: { tenantId: 'tenant-a' },
+        continuationContext: { region: 'us-east', tenantId: 'tenant-a' },
         hostFunctions,
         resolutions: [{ interruptionId, value: 'approved-for-a' }],
         source,
       }),
     ).resolves.toEqual({ status: 'completed', value: 'approved-for-a' });
+  });
+
+  it('rejects native RUN_PROTOCOL_ERROR result frame even while an interruption is pending', async () => {
+    const encodeStarted = createPromiseWithResolvers<null>();
+    const finishEncode = createPromiseWithResolvers<null>();
+    let activeWorker: FaultWorker | undefined;
+    let runInfo: { invocationId: string; sentinel: string } | undefined;
+
+    setRuntimeWorkerFactoryForTest(() => {
+      activeWorker = new FaultWorker((message, worker) => {
+        if (message.type !== 'run') {
+          return;
+        }
+        runInfo = {
+          invocationId: message.invocationId,
+          sentinel: message.sentinel,
+        };
+        queueMicrotask(() => {
+          worker.emit('message', {
+            frameSeq: 1,
+            invocationId: message.invocationId,
+            sentinel: message.sentinel,
+            type: 'started',
+          });
+          worker.emit('message', {
+            frameSeq: 2,
+            hostFunctionName: 'tools.pause',
+            inputJson: '[[]]',
+            invocationId: message.invocationId,
+            requestId: `${message.invocationId}:bridge-1`,
+            requestIndex: 1,
+            sentinel: message.sentinel,
+            type: 'host-function-request',
+          });
+          worker.emit('message', {
+            frameSeq: 3,
+            invocationId: message.invocationId,
+            requestCount: 1,
+            responseCount: 0,
+            sentinel: message.sentinel,
+            type: 'bridge-idle',
+          });
+        });
+      });
+      return activeWorker;
+    });
+
+    const runner = createRunner({
+      continuationCodec: {
+        decode: () => {
+          throw new Error('unused');
+        },
+        encode: async () => {
+          encodeStarted.resolve(null);
+          await finishEncode.promise;
+          return 'encoded-token';
+        },
+      },
+    });
+
+    const pending = runner.run({
+      hostFunctions: {
+        tools: {
+          pause: () => getHostFunctionContext().interrupt({ step: 1 }),
+        },
+      },
+      source: 'return await tools.pause();',
+    });
+
+    await encodeStarted.promise;
+    finishEncode.resolve(null);
+    await setImmediate();
+    // Native worker reports RUN_PROTOCOL_ERROR in its result frame — must fail closed,
+    // never resolve as an interrupted continuation!
+    activeWorker?.emit('message', {
+      error: {
+        code: 'RUN_PROTOCOL_ERROR',
+        message: 'Native detected unsolicited frame.',
+        name: 'RunProtocolError',
+      },
+      frameSeq: 4,
+      invocationId: runInfo?.invocationId,
+      sentinel: runInfo?.sentinel,
+      success: false,
+      type: 'result',
+    });
+
+    await expect(pending).rejects.toMatchObject({
+      code: 'RUN_PROTOCOL_ERROR',
+    });
+  });
+
+  it('does not swallow guest exceptions or produce sparse ledgers with detached interrupting calls', async () => {
+    const runner = createRunner({
+      continuationSecret: 'detached-interrupt-regression-secret-32b',
+    });
+    const slowGate = createPromiseWithResolvers<string>();
+
+    const hostFunctions: HostFunctions = {
+      tools: {
+        pause: () => getHostFunctionContext().interrupt({ step: 'pause' }),
+        slow: () => slowGate.promise,
+      },
+    };
+
+    // Case A: [slow, pause] + throw must surface guest-boom-a (not sparse-array protocol error).
+    await expect(
+      runner.run({
+        hostFunctions,
+        source: `
+          void tools.slow();
+          void tools.pause();
+          throw new Error('guest-boom-a');
+        `,
+      }),
+    ).rejects.toThrow('guest-boom-a');
+
+    // Case B: [pause, slow] + throw must surface guest-boom-b (not resolve interrupted).
+    await expect(
+      runner.run({
+        hostFunctions,
+        source: `
+          void tools.pause();
+          void tools.slow();
+          throw new Error('guest-boom-b');
+        `,
+      }),
+    ).rejects.toThrow('guest-boom-b');
+
+    slowGate.resolve('done');
+  });
+
+  it('does not leak outer ALS into nested continuation codec timeout listeners or reject getters lazily', async () => {
+    let getterInvoked = false;
+    const getterTools = {
+      tools: {},
+    };
+    Object.defineProperty(getterTools.tools, 'secret', {
+      enumerable: true,
+      get() {
+        getterInvoked = true;
+        return () => 'leaked';
+      },
+    });
+    await expect(
+      run({
+        hostFunctions: getterTools as HostFunctions,
+        source: 'return await tools.secret();',
+      }),
+    ).rejects.toThrow(/must be a data property/u);
+    expect(getterInvoked).toBe(false);
+
+    let leakedInvocationId: string | undefined;
+    const codecRunner = createRunner({
+      continuationCodec: {
+        decode: (_token, context) => {
+          const deferred = createPromiseWithResolvers<never>();
+          context?.abortSignal.addEventListener('abort', () => {
+            try {
+              leakedInvocationId = getHostFunctionContext().invocationId;
+            } catch {
+              leakedInvocationId = undefined;
+            }
+            deferred.reject(new Error('decode-aborted'));
+          });
+          return deferred.promise;
+        },
+        encode: () => 'tok',
+      },
+    });
+
+    const outer = await run({
+      hostFunctions: {
+        outer: {
+          runNested: async () => {
+            await expect(
+              codecRunner.run({
+                continuation: 'tok',
+                limits: { timeoutMs: 25 },
+                resolutions: [{ interruptionId: 'interrupt-1', value: 1 }],
+                source: 'return 1;',
+              }),
+            ).rejects.toMatchObject({ code: 'RUN_TIMEOUT' });
+            return 'outer-ok';
+          },
+        },
+      },
+      source: 'return await outer.runNested();',
+    });
+    expect(outer).toEqual({ status: 'completed', value: 'outer-ok' });
+    expect(leakedInvocationId).toBeUndefined();
+  });
+
+  it('rejects pre-started bridge and successful result frames', async () => {
+    for (const preStartFrame of [
+      {
+        hostFunctionName: 'tools.a',
+        inputJson: '[]',
+        requestId: 'pre:bridge-1',
+        requestIndex: 0,
+        type: 'host-function-request',
+      },
+      {
+        success: true,
+        type: 'result',
+        valueJson: '[1]',
+      },
+    ]) {
+      setRuntimeWorkerFactoryForTest(
+        () =>
+          new FaultWorker((message, worker) => {
+            if (message.type !== 'run') {
+              return;
+            }
+            queueMicrotask(() => {
+              worker.emit('message', {
+                ...preStartFrame,
+                frameSeq: 1,
+                invocationId: message.invocationId,
+                sentinel: message.sentinel,
+              });
+            });
+          }),
+      );
+      await expect(
+        run({
+          hostFunctions: { tools: { a: () => 1 } },
+          source: 'return 1;',
+        }),
+      ).rejects.toMatchObject({ code: 'RUN_PROTOCOL_ERROR' });
+    }
+  });
+
+  it('allows outer guest try/catch to catch an inner run() RunProtocolError', async () => {
+    const res = await run({
+      hostFunctions: {
+        outer: {
+          callNested: async () => {
+            const outerCtx = getHostFunctionContext();
+            return await run({
+              hostFunctions: {
+                inner: {
+                  steal: () => outerCtx.interrupt('forged'),
+                },
+              },
+              source: 'return await inner.steal();',
+            });
+          },
+        },
+      },
+      source: `
+        try {
+          await outer.callNested();
+          return 'unexpected-success';
+        } catch (err) {
+          return 'caught:' + err.message;
+        }
+      `,
+    });
+    expect(res.status).toBe('completed');
+    if (res.status === 'completed') {
+      expect(String(res.value)).toContain('caught:');
+    }
   });
 });

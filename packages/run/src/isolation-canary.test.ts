@@ -140,11 +140,18 @@ describe('16-tenant real-process isolation canary chaos', () => {
             },
           };
 
+          // Even-indexed tenants omit memoryLimitBytes so they exercise the
+          // default 64 MiB prewarmed standby (*active = w) fast path under chaos.
+          const tenantLimits =
+            index % 2 === 0
+              ? undefined
+              : { memoryLimitBytes: 16 * 1024 * 1024 };
+          const moduleSpecifier = `secret-${tenant.id}-${tenant.moduleCanary}.js`;
           const moduleLoader = {
             identity: `loader-${tenant.id}`,
             load: (specifier: string) => {
               observedModuleSpecifiers.push(specifier);
-              if (specifier === `secret-${tenant.id}.js`) {
+              if (specifier === moduleSpecifier) {
                 return `export const modSecret = ${JSON.stringify(tenant.moduleCanary)};`;
               }
               throw new Error(`Unknown module ${specifier}`);
@@ -154,7 +161,7 @@ describe('16-tenant real-process isolation canary chaos', () => {
           // Phase 1: Interrupting run with async + sync + module + console + nested run
           const source = `
               console.log(${JSON.stringify(`CONSOLE:${tenant.id}:${tenant.canary}`)});
-              const mod = await import(${JSON.stringify(`secret-${tenant.id}.js`)});
+              const mod = await import(${JSON.stringify(moduleSpecifier)});
               const s = syncVault.echo(${JSON.stringify(tenant.canary)});
               const a = await vault.asyncEcho(${JSON.stringify(tenant.canary)});
               const n = await vault.runNested();
@@ -172,7 +179,7 @@ describe('16-tenant real-process isolation canary chaos', () => {
           const first = await runner.run({
             continuationContext: { tenantId: tenant.id },
             hostFunctions,
-            limits: { memoryLimitBytes: 16 * 1024 * 1024 },
+            ...(tenantLimits === undefined ? {} : { limits: tenantLimits }),
             moduleLoader,
             source,
             sourceType: 'function-body',
@@ -193,7 +200,7 @@ describe('16-tenant real-process isolation canary chaos', () => {
                 continuation: first.continuation,
                 continuationContext: { tenantId: otherTenant.id },
                 hostFunctions,
-                limits: { memoryLimitBytes: 16 * 1024 * 1024 },
+                ...(tenantLimits === undefined ? {} : { limits: tenantLimits }),
                 moduleLoader,
                 resolutions: [
                   {
@@ -212,7 +219,7 @@ describe('16-tenant real-process isolation canary chaos', () => {
             continuation: first.continuation,
             continuationContext: { tenantId: tenant.id },
             hostFunctions,
-            limits: { memoryLimitBytes: 16 * 1024 * 1024 },
+            ...(tenantLimits === undefined ? {} : { limits: tenantLimits }),
             moduleLoader,
             resolutions: [
               {
@@ -233,7 +240,7 @@ describe('16-tenant real-process isolation canary chaos', () => {
           const err = await runner
             .run({
               continuationContext: { tenantId: tenant.id },
-              limits: { memoryLimitBytes: 16 * 1024 * 1024 },
+              ...(tenantLimits === undefined ? {} : { limits: tenantLimits }),
               source: `throw new Error(${JSON.stringify(tenant.errorCanary)});`,
             })
             .catch((error: unknown) => error);

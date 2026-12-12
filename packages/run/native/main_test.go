@@ -521,4 +521,45 @@ func TestResponseIsolationFaultInjection(t *testing.T) {
 			t.Fatalf("expected RUN_PROTOCOL_ERROR when prewarmed active is already bound, got %v", problem)
 		}
 	})
+
+	t.Run("cross-variant fields in response rejected", func(t *testing.T) {
+		s := start(t, request(`return await tools.a()`))
+		s.expect("host-function-request", nil)
+		s.expect("bridge-idle", nil)
+		s.send(fields{"type": "bridge-response", "requestId": "test:bridge-1", "sequence": 1, "success": true, "valueJson": "[1]", "dateNowMs": 1})
+		s.failure("RUN_PROTOCOL_ERROR")
+	})
+
+	t.Run("CPU timeout during console sendFrame preserves monotonic frameSeq", func(t *testing.T) {
+		req := request(`while (true) { console.log("abcdefghij"); }`)
+		req.Options.CPUTimeoutMs = 15
+		req.Options.TimeoutMs = 5000
+		req.Options.MaxConsoleOutputBytes = 1024 * 1024
+		s := start(t, req)
+		for {
+			var got fields
+			if err := frame(s.stdout, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got["invocationId"] != "test" || got["sentinel"] != testSentinel || got["frameSeq"] != float64(s.inSeq) {
+				t.Fatalf("frameSeq/sentinel mismatch at seq %d: got %v", s.inSeq, got)
+			}
+			s.inSeq++
+			if got["type"] == "console" {
+				continue
+			}
+			if got["type"] != "result" {
+				t.Fatalf("expected console or result, got %v", got)
+			}
+			if got["success"] != false {
+				t.Fatalf("expected failure result, got %v", got)
+			}
+			errObj := got["error"].(map[string]any)
+			if errObj["code"] != "RUN_CPU_TIMEOUT" {
+				t.Fatalf("expected RUN_CPU_TIMEOUT, got %v", errObj)
+			}
+			break
+		}
+		s.expect("ready", nil)
+	})
 }

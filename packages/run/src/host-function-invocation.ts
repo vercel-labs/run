@@ -10,6 +10,7 @@ import {
   getHostFunctionInterruptOwner,
   isHostFunctionInterruptSignal,
 } from './interrupt.js';
+import { markInternalProtocolError } from './runtime/invocation-sentinel.js';
 import type {
   HostFunctionSnapshot,
   InvokableHostFunction,
@@ -156,8 +157,11 @@ const assertActiveContextMatches = (
     store.requestId !== scope.requestId ||
     store.context !== context
   ) {
-    throw new RunProtocolError(
-      `Host function context isolation mismatch at ${phase}.`,
+    throw markInternalProtocolError(
+      new RunProtocolError(
+        `Host function context isolation mismatch at ${phase}.`,
+      ),
+      scope.capabilityToken,
     );
   }
 };
@@ -244,11 +248,18 @@ export const invokeHostFunction = async ({
       if (
         owner === undefined ||
         owner.capabilityToken !== scope.capabilityToken ||
-        owner.invocationId !== scope.invocationId ||
-        owner.requestId !== scope.requestId
+        owner.invocationId !== scope.invocationId
       ) {
-        throw new RunProtocolError(
-          'Cross-invocation interrupt attribution mismatch.',
+        throw markInternalProtocolError(
+          new RunProtocolError(
+            'Cross-invocation interrupt attribution mismatch.',
+          ),
+          scope.capabilityToken,
+        );
+      }
+      if (owner.requestId !== scope.requestId) {
+        throw new RunHostFunctionError(
+          'Interrupt signal belongs to a different host function request within this invocation.',
         );
       }
       const payloadJson = toJsonPayload(

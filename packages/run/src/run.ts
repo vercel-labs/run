@@ -1,6 +1,10 @@
 import { Buffer } from 'node:buffer';
 import { createSignedContinuationCodec } from './continuation-codec.js';
-import { createRunnerToken } from './runtime/invocation-sentinel.js';
+import { exitHostFunctionContext } from './host-function-context.js';
+import {
+  createRunnerToken,
+  isValidStrictContinuationContext,
+} from './runtime/invocation-sentinel.js';
 import type {
   HostFunctionSnapshot,
   InvokableHostFunction,
@@ -111,17 +115,23 @@ const RESERVED_HOST_FUNCTION_NAMES = new Set([
 
 const HOST_FUNCTION_IDENTIFIER_PATTERN = /^[A-Za-z_$][\w$]*$/u;
 
-const assertEnumerableProperties = (
+const readEnumerableDataEntries = (
   value: object,
   label: (name: string) => string,
-): void => {
+): [string, unknown][] => {
+  const entries: [string, unknown][] = [];
   for (const [name, descriptor] of Object.entries(
     Object.getOwnPropertyDescriptors(value),
   )) {
     if (descriptor.enumerable !== true) {
       throw new TypeError(`${label(name)} must be enumerable.`);
     }
+    if (!Object.hasOwn(descriptor, 'value')) {
+      throw new TypeError(`${label(name)} must be a data property.`);
+    }
+    entries.push([name, descriptor.value]);
   }
+  return entries;
 };
 
 const validateAndSnapshotHostFunctions = (
@@ -129,14 +139,10 @@ const validateAndSnapshotHostFunctions = (
 ): { manifest: HostFunctionManifest; snapshot: HostFunctionSnapshot } => {
   const hostFunctionManifest = new Map<string, ReadonlySet<string>>();
   const snapshot = new Map<string, InvokableHostFunction>();
-  assertEnumerableProperties(
+  for (const [namespace, group] of readEnumerableDataEntries(
     hostFunctions,
-    namespace => `Host function namespace "${namespace}"`,
-  );
-  for (const [namespace, group] of Object.entries(hostFunctions)) {
-    if (!Object.hasOwn(hostFunctions, namespace)) {
-      continue;
-    }
+    name => `Host function namespace "${name}"`,
+  )) {
     if (
       Buffer.byteLength(namespace) > 512 ||
       !HOST_FUNCTION_IDENTIFIER_PATTERN.test(namespace)
@@ -156,14 +162,10 @@ const validateAndSnapshotHostFunctions = (
       );
     }
     const hostFunctionNames = new Set<string>();
-    assertEnumerableProperties(
+    for (const [name, hostFunction] of readEnumerableDataEntries(
       group,
-      name => `Host function "${namespace}.${name}"`,
-    );
-    for (const [name, hostFunction] of Object.entries(group)) {
-      if (!Object.hasOwn(group, name)) {
-        continue;
-      }
+      entryName => `Host function "${namespace}.${entryName}"`,
+    )) {
       if (
         !HOST_FUNCTION_IDENTIFIER_PATTERN.test(name) ||
         Buffer.byteLength(`${namespace}.${name}`) > 1024 ||
@@ -277,67 +279,71 @@ export const createRunner = <TOKEN = string>(
     );
   }
   return {
-    async run<OUTPUT = unknown>(
+    run<OUTPUT = unknown>(
       input: RunInput<TOKEN>,
     ): Promise<RunResult<OUTPUT, TOKEN>> {
-      const copiedInput = copyRunInput(input);
-      const hostFunctions = copiedInput.hostFunctions ?? Object.create(null);
-      const { manifest: hostFunctionManifest, snapshot: hostFunctionSnapshot } =
-        validateAndSnapshotHostFunctions(hostFunctions);
-      for (const namespace of syncHostFunctionManifest.keys()) {
-        if (hostFunctionManifest.has(namespace)) {
+      return exitHostFunctionContext(async () => {
+        const copiedInput = copyRunInput(input);
+        const hostFunctions = copiedInput.hostFunctions ?? Object.create(null);
+        const {
+          manifest: hostFunctionManifest,
+          snapshot: hostFunctionSnapshot,
+        } = validateAndSnapshotHostFunctions(hostFunctions);
+        for (const namespace of syncHostFunctionManifest.keys()) {
+          if (hostFunctionManifest.has(namespace)) {
+            throw new TypeError(
+              `Host function namespace "${namespace}" cannot be both asynchronous and synchronous.`,
+            );
+          }
+        }
+        if (
+          copiedInput.sourceType !== undefined &&
+          !isRunSourceType(copiedInput.sourceType)
+        ) {
+          throw new TypeError('Invalid sourceType configuration.');
+        }
+        const moduleLoader = snapshotModuleLoader(copiedInput.moduleLoader);
+        if (
+          moduleLoader !== undefined &&
+          copiedInput.continuation !== undefined &&
+          (moduleLoader.identity === undefined ||
+            moduleLoader.identity.length === 0)
+        ) {
           throw new TypeError(
-            `Host function namespace "${namespace}" cannot be both asynchronous and synchronous.`,
+            'A module loader must have a non-empty identity to resume a continuation.',
           );
         }
-      }
-      if (
-        copiedInput.sourceType !== undefined &&
-        !isRunSourceType(copiedInput.sourceType)
-      ) {
-        throw new TypeError('Invalid sourceType configuration.');
-      }
-      const moduleLoader = snapshotModuleLoader(copiedInput.moduleLoader);
-      if (
-        moduleLoader !== undefined &&
-        copiedInput.continuation !== undefined &&
-        (moduleLoader.identity === undefined ||
-          moduleLoader.identity.length === 0)
-      ) {
-        throw new TypeError(
-          'A module loader must have a non-empty identity to resume a continuation.',
-        );
-      }
-      if (
-        requireContinuationContext &&
-        copiedInput.continuationContext === undefined
-      ) {
-        throw new TypeError(
-          'Runner requireContinuationContext is enabled; every run() call must provide continuationContext.',
-        );
-      }
-      const value = await runManaged({
-        ...copiedInput,
-        continuationAudience,
-        continuationCodec,
-        continuationEnabled:
-          options.continuationCodec !== undefined ||
-          configuredSecret !== undefined,
-        hostFunctionManifest,
-        hostFunctionSnapshot,
-        hostFunctions,
-        limits: {
-          ...options.limits,
-          ...copiedInput.limits,
-        },
-        ...(moduleLoader === undefined ? {} : { moduleLoader }),
-        requireContinuationContext,
-        runnerToken,
-        syncHostFunctionManifest,
-        syncHostFunctionSnapshot,
-        syncHostFunctions,
+        if (
+          requireContinuationContext &&
+          !isValidStrictContinuationContext(copiedInput.continuationContext)
+        ) {
+          throw new TypeError(
+            'Runner requireContinuationContext is enabled; every run() call must provide a non-empty continuationContext without undefined values.',
+          );
+        }
+        const value = await runManaged({
+          ...copiedInput,
+          continuationAudience,
+          continuationCodec,
+          continuationEnabled:
+            options.continuationCodec !== undefined ||
+            configuredSecret !== undefined,
+          hostFunctionManifest,
+          hostFunctionSnapshot,
+          hostFunctions,
+          limits: {
+            ...options.limits,
+            ...copiedInput.limits,
+          },
+          ...(moduleLoader === undefined ? {} : { moduleLoader }),
+          requireContinuationContext,
+          runnerToken,
+          syncHostFunctionManifest,
+          syncHostFunctionSnapshot,
+          syncHostFunctions,
+        });
+        return value as RunResult<OUTPUT, TOKEN>;
       });
-      return value as RunResult<OUTPUT, TOKEN>;
     },
   };
 };

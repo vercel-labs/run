@@ -314,6 +314,7 @@ describe('2-tenant bounded exhaustive isolation model', () => {
         const abortA = new AbortController();
         const aStarted = createPromiseWithResolvers<null>();
         const lateResolveA = createPromiseWithResolvers<string>();
+        const postAbortObserved = createPromiseWithResolvers<boolean>();
         const hostA = createRunner();
         const runA = hostA.run({
           abortSignal: abortA.signal,
@@ -324,7 +325,13 @@ describe('2-tenant bounded exhaustive isolation model', () => {
                 aStarted.resolve(null);
                 const value = await lateResolveA.promise;
                 // After abort, ALS must be deactivated immediately.
-                expect(() => getHostFunctionContext()).toThrow();
+                let threw = false;
+                try {
+                  getHostFunctionContext();
+                } catch {
+                  threw = true;
+                }
+                postAbortObserved.resolve(threw);
                 return `${ctx.invocationId}:${value}`;
               },
             },
@@ -352,6 +359,7 @@ describe('2-tenant bounded exhaustive isolation model', () => {
           status: 'completed',
           value: 'TENANT_B_CLEAN',
         });
+        await expect(postAbortObserved.promise).resolves.toBe(true);
         return;
       }
 

@@ -817,6 +817,7 @@ interface StandbyEntry {
   onStderrData: (chunk: Buffer) => void;
   onStderrError: () => void;
   onStdinError: () => void;
+  onStdoutError: () => void;
   proc: ChildProcess;
   resolveClosed: (code: number) => void;
   readonly standbyId: symbol;
@@ -824,6 +825,7 @@ interface StandbyEntry {
   stderrBytes: number;
   stderrChunks: Buffer[];
   stdinBytesWritten: number;
+  readonly usedSeatbelt: boolean;
 }
 
 const standbyPools = new Map<string, StandbyEntry[]>();
@@ -967,7 +969,7 @@ function discardStandbyPool(executable: string): void {
     return;
   }
   while (pool.length > 0) {
-    const [entry] = pool;
+    const entry = pool.pop();
     if (entry) {
       discardStandby(executable, entry);
     }
@@ -995,6 +997,9 @@ function invalidateCache(executable: string, removeCorruptDir = false): void {
 
 function spawnStandby(executable: string, cacheDir: string): void {
   ensureExitCleanup();
+  const usedSeatbelt =
+    process.platform === 'darwin' &&
+    (!darwinNestedSeatbelt || process.env.RUN_REQUIRE_SANDBOX === '1');
   let proc: ChildProcess;
   try {
     proc = spawnRunner(executable, { cacheDir, mode: 'run' });
@@ -1049,6 +1054,7 @@ function spawnStandby(executable: string, cacheDir: string): void {
       // Diagnostic-only stream.
     },
     onStdinError: () => discardStandby(executable, entry),
+    onStdoutError: () => discardStandby(executable, entry),
     proc,
     resolveClosed,
     standbyId: Symbol('run.standby-worker'),
@@ -1056,6 +1062,7 @@ function spawnStandby(executable: string, cacheDir: string): void {
     stderrBytes: 0,
     stderrChunks: [],
     stdinBytesWritten: 0,
+    usedSeatbelt,
   };
   entry.idleTimer.unref();
   // Register process error/close handlers before touching stdio streams so
@@ -1075,6 +1082,7 @@ function spawnStandby(executable: string, cacheDir: string): void {
 
   proc.stdin.on('error', entry.onStdinError);
   proc.stdout.once('data', entry.onEarlyStdout);
+  proc.stdout.on('error', entry.onStdoutError);
   proc.stderr.on('data', entry.onStderrData);
   proc.stderr.on('error', entry.onStderrError);
 
@@ -1287,6 +1295,32 @@ function startBackgroundPrecompile(executable: string): void {
   }
 }
 
+function isClaimableStandby(entry: StandbyEntry): boolean {
+  const requireSeatbelt =
+    process.platform === 'darwin' && process.env.RUN_REQUIRE_SANDBOX === '1';
+  if (
+    entry.state !== 'warming' ||
+    entry.claimedBySentinel !== undefined ||
+    entry.earlyStdoutBytes !== 0 ||
+    entry.stdinBytesWritten !== 0 ||
+    (requireSeatbelt && !entry.usedSeatbelt) ||
+    claimedChildren.has(entry.proc)
+  ) {
+    return false;
+  }
+  return (
+    typeof entry.proc.pid === 'number' &&
+    entry.proc.pid > 0 &&
+    entry.proc.exitCode === null &&
+    entry.proc.signalCode === null &&
+    entry.proc.stdin !== null &&
+    !entry.proc.stdin.destroyed &&
+    entry.proc.stdout !== null &&
+    !entry.proc.stdout.readableEnded &&
+    entry.proc.stderr !== null
+  );
+}
+
 function claimStandby(
   executable: string,
   sentinel: string,
@@ -1301,13 +1335,7 @@ function claimStandby(
       continue;
     }
     if (
-      entry.state === 'warming' &&
-      entry.claimedBySentinel === undefined &&
-      entry.earlyStdoutBytes === 0 &&
-      entry.stdinBytesWritten === 0 &&
-      !claimedChildren.has(entry.proc) &&
-      entry.proc.exitCode === null &&
-      entry.proc.signalCode === null &&
+      isClaimableStandby(entry) &&
       entry.proc.stdin &&
       entry.proc.stdout &&
       entry.proc.stderr
@@ -1320,6 +1348,7 @@ function claimStandby(
       entry.proc.off('error', entry.onError);
       entry.proc.stdin.off('error', entry.onStdinError);
       entry.proc.stdout.off('data', entry.onEarlyStdout);
+      entry.proc.stdout.off('error', entry.onStdoutError);
       entry.proc.stderr.off('data', entry.onStderrData);
       entry.proc.stderr.off('error', entry.onStderrError);
       entry.proc.ref();
@@ -1493,6 +1522,10 @@ export function createRuntimeWorker(): RuntimeWorker {
       stderrBytes = 0;
     }
     ready = envelope.type === 'ready';
+    if (ready && pendingQueuedCount() > 0) {
+      fail();
+      return;
+    }
     events.emit('message', message);
   }
 

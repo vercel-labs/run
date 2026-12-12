@@ -118,6 +118,7 @@ const createTerminalWorker = (
 const expectCleanRun = async (): Promise<void> => {
   setRuntimeWorkerFactoryForTest(() =>
     createProtocolWorker(invocationId => [
+      { invocationId, type: 'started' },
       { invocationId, success: true, type: 'result', valueJson: '[1]' },
       { invocationId, type: 'ready' },
     ]),
@@ -152,12 +153,18 @@ describe('manager protocol state machine', () => {
               frameSeq: 1,
               invocationId,
               sentinel,
+              type: 'started',
+            });
+            emit('message', {
+              frameSeq: 2,
+              invocationId,
+              sentinel,
               success: true,
               type: 'result',
               valueJson: '[1]',
             });
             emit('message', {
-              frameSeq: 2,
+              frameSeq: 3,
               invocationId,
               sentinel,
               type: 'ready',
@@ -196,6 +203,7 @@ describe('manager protocol state machine', () => {
     {
       message: /started after its terminal result/u,
       messages: (invocationId: string) => [
+        { invocationId, type: 'started' },
         { invocationId, success: true, type: 'result', valueJson: '[1]' },
         { invocationId, type: 'started' },
       ],
@@ -209,6 +217,7 @@ describe('manager protocol state machine', () => {
     {
       message: /duplicate result/u,
       messages: (invocationId: string) => [
+        { invocationId, type: 'started' },
         { invocationId, success: true, type: 'result', valueJson: '[1]' },
         { invocationId, success: true, type: 'result', valueJson: '[2]' },
       ],
@@ -229,6 +238,7 @@ describe('manager protocol state machine', () => {
     {
       message: /bridge-idle count mismatch/u,
       messages: (invocationId: string) => [
+        { invocationId, type: 'started' },
         {
           invocationId,
           requestCount: 1,
@@ -289,6 +299,7 @@ describe('manager protocol state machine', () => {
     const hostFunction = vi.fn(() => 'effect');
     setRuntimeWorkerFactoryForTest(() =>
       createProtocolWorker(invocationId => [
+        { invocationId, type: 'started' },
         { invocationId, success: true, type: 'result', valueJson: '[1]' },
         {
           hostFunctionName: 'tools.effect',
@@ -375,6 +386,12 @@ describe('manager protocol state machine', () => {
             queueMicrotask(() => {
               emit('message', {
                 frameSeq: 1,
+                invocationId,
+                sentinel,
+                type: 'started',
+              });
+              emit('message', {
+                frameSeq: 2,
                 hostFunctionName: 'tools.pause',
                 inputJson: '[[]]',
                 invocationId,
@@ -384,7 +401,7 @@ describe('manager protocol state machine', () => {
                 type: 'host-function-request',
               });
               emit('message', {
-                frameSeq: 2,
+                frameSeq: 3,
                 invocationId,
                 requestCount: 1,
                 responseCount: 0,
@@ -427,14 +444,14 @@ describe('manager protocol state machine', () => {
           message: `JavaScript runtime failed with ${code}.`,
           name,
         },
-        frameSeq: 3,
+        frameSeq: 4,
         invocationId,
         sentinel,
         success: false,
         type: 'result',
       });
       emitWorker?.('message', {
-        frameSeq: 4,
+        frameSeq: 5,
         invocationId,
         sentinel,
         type: 'ready',
@@ -469,6 +486,12 @@ describe('manager protocol state machine', () => {
           queueMicrotask(() => {
             emit('message', {
               frameSeq: 1,
+              invocationId: message.invocationId,
+              sentinel: message.sentinel,
+              type: 'started',
+            });
+            emit('message', {
+              frameSeq: 2,
               hostFunctionName: 'tools.pause',
               inputJson: '[[]]',
               invocationId: message.invocationId,
@@ -478,7 +501,7 @@ describe('manager protocol state machine', () => {
               type: 'host-function-request',
             });
             emit('message', {
-              frameSeq: 2,
+              frameSeq: 3,
               invocationId: message.invocationId,
               requestCount: 1,
               responseCount: 0,
@@ -515,7 +538,7 @@ describe('manager protocol state machine', () => {
       value => (value as { type?: string }).type === 'run',
     ) as { invocationId: string; sentinel: string };
     emitWorker?.('message', {
-      frameSeq: 3,
+      frameSeq: 4,
       invocationId,
       sentinel,
       success: true,
@@ -565,12 +588,18 @@ describe('manager protocol state machine', () => {
               frameSeq: 1,
               invocationId,
               sentinel,
+              type: 'started',
+            });
+            emit('message', {
+              frameSeq: 2,
+              invocationId,
+              sentinel,
               success: true,
               type: 'result',
               valueJson: '[1]',
             });
             emit('message', {
-              frameSeq: 2,
+              frameSeq: 3,
               invocationId,
               sentinel,
               type: 'ready',

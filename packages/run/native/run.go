@@ -259,7 +259,14 @@ func (w *worker) console(callback string, argc, argv uint32) {
 	if callback == "console.error" {
 		stream = "stderr"
 	}
-	envelope := len(encode(fields{"type": "console", "invocationId": w.InvocationID, "stream": stream, "line": ""}))
+	envelope := len(encode(fields{
+		"frameSeq":     w.nextOutSeq(),
+		"invocationId": w.InvocationID,
+		"line":         "",
+		"sentinel":     w.Sentinel,
+		"stream":       stream,
+		"type":         "console",
+	}))
 	if !stringFitsFrame(envelope, outLine) {
 		w.consoleBudget = 0
 		return

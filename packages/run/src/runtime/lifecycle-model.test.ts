@@ -43,7 +43,7 @@ function transition(
       return phase === 'new' ? 'started' : 'protocol';
     }
     case 'result': {
-      return phase === 'result' ? 'protocol' : 'result';
+      return phase === 'started' ? 'result' : 'protocol';
     }
     case 'budget': {
       return phase === 'result' ? 'protocol' : 'budget';
@@ -169,6 +169,9 @@ async function requestInterruption(
   sentinel: string,
 ) {
   worker.emitEnvelope(invocationId, sentinel, {
+    type: 'started',
+  });
+  worker.emitEnvelope(invocationId, sentinel, {
     hostFunctionName: 'tools.pause',
     inputJson: '[[]]',
     requestId: `${invocationId}:bridge-1`,
@@ -211,7 +214,7 @@ describe('one-shot worker lifecycle', () => {
 
   for (const cancelled of [false, true]) {
     const mode = cancelled ? 'after cancellation' : 'ordinary';
-    it.each(traces(cancelled))(
+    it.each(traces(cancelled, cancelled ? 'started' : 'new'))(
       `${mode}: $actions -> $outcome`,
       async ({ actions, outcome }) => {
         setMaxWorkers(1);

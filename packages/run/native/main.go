@@ -235,8 +235,15 @@ func (w *worker) sendFrame(kind string, msg fields) error {
 	if msg == nil {
 		msg = fields{}
 	}
+	// Pause guest CPU accounting before allocating frameSeq so that if w.pause()/w.check()
+	// panics (CPU timeout, wall timeout, cancel, or protocol fault), frameSeq is never skipped
+	// before serve() emits the terminal result frame.
+	paused := !w.started.IsZero()
+	if paused {
+		w.pause()
+		defer w.resume()
+	}
 	seq := w.nextOutSeq()
-	w.outSeq = seq + 1
 	msg["type"] = kind
 	msg["invocationId"] = w.InvocationID
 	msg["sentinel"] = w.Sentinel
@@ -245,13 +252,7 @@ func (w *worker) sendFrame(kind string, msg fields) error {
 	if len(b) > maxFrame {
 		return errProtocol
 	}
-	// Pause guest CPU accounting around blocking pipe writes so parent stdout
-	// backpressure is not charged as guest CPU time (wall deadline still applies).
-	paused := !w.started.IsZero()
-	if paused {
-		w.pause()
-		defer w.resume()
-	}
+	w.outSeq = seq + 1
 	if err := binary.Write(w.out, binary.BigEndian, uint32(len(b))); err != nil {
 		return err
 	}
@@ -295,10 +296,12 @@ func (w *worker) readResponses(r io.Reader, cancel context.CancelCauseFunc) {
 			cancel(context.Canceled)
 			return
 		case "sync-response", "bridge-response":
-			if m.Success == nil || (!*m.Success && m.Error == nil) ||
-				(m.DateNowMs != nil && *m.DateNowMs < 0) ||
-				(m.Type == "sync-response" && (*m.Success && m.Payload == nil || m.Sequence < 1)) ||
-				(m.Type == "bridge-response" && (*m.Success && m.ValueJSON == nil || m.RequestID == "" || m.DateNowMs == nil)) {
+			if m.Success == nil ||
+				(!*m.Success && m.Error == nil) ||
+				(*m.Success && m.Error != nil) ||
+				(m.DateNowMs != nil && (*m.DateNowMs < 0 || *m.DateNowMs > (1<<53)-1)) ||
+				(m.Type == "sync-response" && ((*m.Success && m.Payload == nil) || m.Sequence < 1 || m.RequestID != "" || m.ValueJSON != nil)) ||
+				(m.Type == "bridge-response" && ((*m.Success && m.ValueJSON == nil) || m.RequestID == "" || m.DateNowMs == nil || m.Sequence != 0 || m.Payload != nil)) {
 				cancel(errProtocol)
 				return
 			}
@@ -420,7 +423,13 @@ func serve(r io.Reader, out io.Writer, cfg serveConfig) error {
 	value, problem := w.run()
 	w.mu.Lock()
 	unconsumed := len(w.queued) != 0 || w.syncReply != nil
-	unsolicited := len(w.queued) > len(w.pending) || w.syncReply != nil
+	unsolicited := false
+	for _, queued := range w.queued {
+		if _, ok := w.pending[queued.RequestID]; !ok {
+			unsolicited = true
+			break
+		}
+	}
 	protocolFault := context.Cause(w.ctx) == errProtocol
 	w.mu.Unlock()
 	if protocolFault || unsolicited || (problem == nil && unconsumed) {
