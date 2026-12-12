@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer';
 import { RunProtocolError } from '../errors.js';
 import type { SerializableError } from '../types.js';
 import type { MainToWorkerMessage, WorkerToMainMessage } from './protocol.js';
+import { MAX_SYNC_BRIDGE_BUFFER_BYTES } from './sync-bridge-protocol.js';
 
 const invalidMessage = (kind: string): RunProtocolError =>
   new RunProtocolError(`Invalid ${kind} worker protocol message.`);
@@ -301,9 +302,11 @@ function assertSyncRequest(value: Record<string, unknown>): void {
     !value.requestIndex ||
     (value.kind !== 1 && value.kind !== 2 && value.kind !== 3) ||
     typeof value.name !== 'string' ||
+    (value.kind === 1 && value.name.length === 0) ||
     Buffer.byteLength(value.name) > 1024 ||
     typeof value.payload !== 'string' ||
-    !value.payload
+    !value.payload ||
+    Buffer.byteLength(value.payload) > MAX_SYNC_BRIDGE_BUFFER_BYTES
   ) {
     throw invalidMessage('sync-request');
   }
@@ -327,6 +330,7 @@ export const assertWorkerToMainMessage: AssertWorkerToMainMessage = value => {
       !isIdentifier(value.invocationId) ||
       (value.stream !== 'stdout' && value.stream !== 'stderr') ||
       typeof value.line !== 'string' ||
+      Buffer.byteLength(value.line) > MAX_SYNC_BRIDGE_BUFFER_BYTES ||
       !value.line.endsWith('\n') ||
       /\p{Cc}/u.test(value.line.slice(0, -1).replaceAll('\t', ''))
     ) {

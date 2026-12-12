@@ -120,6 +120,15 @@ describe('worker protocol hardening', () => {
       success: false,
       type: 'result',
     },
+    {
+      invocationId: 'run-1',
+      kind: 1,
+      name: '',
+      payload: '[[]]',
+      requestIndex: 1,
+      sequence: 1,
+      type: 'sync-request',
+    },
   ])('rejects malformed worker-to-main messages %#', value => {
     expect(() => assertWorkerToMainMessage(value)).toThrowError(
       expect.objectContaining({ code: 'RUN_PROTOCOL_ERROR' }),

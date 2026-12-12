@@ -12,6 +12,7 @@ import { RunBridgeLimitError, RunProtocolError } from '../errors.js';
 import { createPromiseWithResolvers } from '../utils/promise-with-resolvers.js';
 import { parseJson } from '../utils/parse-json.js';
 import { wrapUserCode } from './guest-sources.js';
+import { getStandbyWorkerBudget } from './max-workers.js';
 import { assertMainToWorkerMessage } from './protocol-validation.js';
 import type { MainToWorkerMessage } from './protocol.js';
 
@@ -949,12 +950,26 @@ function spawnStandby(executable: string, cacheDir: string): void {
   pool.push(entry);
 }
 
+const TERMINATE_FALLBACK_MS = 5000;
+
 function replenishStandby(executable: string, cacheDir: string): void {
-  const limit = getStandbyPoolLimit();
+  const configuredLimit = getStandbyPoolLimit();
+  const limit = Math.min(configuredLimit, getStandbyWorkerBudget());
+  const pool = standbyPools.get(executable);
   if (limit === 0 || readyCacheDirs.get(executable) !== cacheDir) {
+    if (pool) {
+      discardStandbyPool(executable);
+    }
     return;
   }
-  const pool = standbyPools.get(executable);
+  if (pool) {
+    while (pool.length > limit) {
+      const excess = pool.pop();
+      if (excess) {
+        discardStandby(executable, excess);
+      }
+    }
+  }
   const current = pool ? pool.length : 0;
   for (let i = current; i < limit; i += 1) {
     spawnStandby(executable, cacheDir);
@@ -1468,21 +1483,43 @@ export function createRuntimeWorker(): RuntimeWorker {
       }
       child.stdin?.write(frame);
     },
-    terminate() {
+    async terminate() {
       stopping = true;
       lastRunFrame = undefined;
       queuedFrames.length = 0;
       queueHead = 0;
-      if (child && child.exitCode === null && child.signalCode === null) {
+      const activeChild = child;
+      if (
+        activeChild &&
+        activeChild.exitCode === null &&
+        activeChild.signalCode === null
+      ) {
         // Parent EOF independently cancels the reactor. Never signal without a
         // valid positive PID (a failed EMFILE spawn leaves pid undefined).
-        child.stdin?.destroy();
-        if (!killChildProcess(child)) {
-          child.stdout?.destroy();
-          child.stderr?.destroy();
+        activeChild.stdin?.destroy();
+        if (!killChildProcess(activeChild)) {
+          activeChild.stdout?.destroy();
+          activeChild.stderr?.destroy();
         }
       }
-      return closed;
+      // Guard against a wedged OS child whose 'close' event never arrives so
+      // invocation slots and memory reservations cannot be held indefinitely.
+      const fallback = createPromiseWithResolvers<number>();
+      const timer = setTimeout(() => {
+        if (activeChild) {
+          killChildProcess(activeChild);
+          activeChild.stdin?.destroy();
+          activeChild.stdout?.destroy();
+          activeChild.stderr?.destroy();
+        }
+        fallback.resolve(-1);
+      }, TERMINATE_FALLBACK_MS);
+      timer.unref();
+      try {
+        return await Promise.race([closed, fallback.promise]);
+      } finally {
+        clearTimeout(timer);
+      }
     },
   });
 }

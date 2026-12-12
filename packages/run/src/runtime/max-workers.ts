@@ -103,6 +103,26 @@ export const getMaxWorkers = ({
 };
 
 /**
+ * Returns the maximum number of standby workers permitted under the current
+ * concurrency and memory admission limits.
+ *
+ * @internal
+ */
+export const getStandbyWorkerBudget = (
+  memoryLimitBytes = 64 * 1024 * 1024,
+): number => {
+  if (configuredMaxWorkers !== undefined) {
+    return configuredMaxWorkers;
+  }
+  const workerBytes = estimatedWorkerBytes(memoryLimitBytes);
+  const { freeBytes } = getWorkerMemoryBudget(workerBytes);
+  return Math.max(
+    1,
+    Math.min(DEFAULT_MAX_WORKERS_CAP, Math.floor(freeBytes / workerBytes)),
+  );
+};
+
+/**
  * Reserves the estimated memory for an invocation before it can allocate.
  * Checks optional worker headroom at the same estimated size, but reserves
  * only the admitted invocation so other callers can use that headroom.
