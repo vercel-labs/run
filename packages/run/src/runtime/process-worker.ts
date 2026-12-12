@@ -472,8 +472,15 @@ function spawnRunner(
   if (useOuterSeccomp) {
     stdio.push('pipe');
   }
+  const env: NodeJS.ProcessEnv = Object.create(null);
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    // Windows CreateProcessW with PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES
+    // requires LOCALAPPDATA in the --jail launcher's environment to resolve the
+    // AppContainer profile; the launcher passes an empty env block to the child.
+    env.LOCALAPPDATA = process.env.LOCALAPPDATA;
+  }
   const proc = spawn(command, args, {
-    env: Object.create(null),
+    env,
     shell: false,
     stdio,
     windowsHide: true,

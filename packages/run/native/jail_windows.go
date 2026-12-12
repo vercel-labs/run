@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,38 +14,41 @@ import (
 )
 
 var (
-	advapi32DLL                  = syscall.NewLazyDLL("advapi32.dll")
-	procCreateJobObjectW         = kernel32DLL.NewProc("CreateJobObjectW")
-	procSetInformationJobObject  = kernel32DLL.NewProc("SetInformationJobObject")
-	procAssignProcessToJobObject = kernel32DLL.NewProc("AssignProcessToJobObject")
-	procInitializeProcThreadAttr = kernel32DLL.NewProc("InitializeProcThreadAttributeList")
-	procUpdateProcThreadAttr     = kernel32DLL.NewProc("UpdateProcThreadAttribute")
-	procDeleteProcThreadAttr     = kernel32DLL.NewProc("DeleteProcThreadAttributeList")
-	procResumeThread             = kernel32DLL.NewProc("ResumeThread")
-	procCreateRestrictedToken    = advapi32DLL.NewProc("CreateRestrictedToken")
-	procSetTokenInformation      = advapi32DLL.NewProc("SetTokenInformation")
-	procConvertStringSidToSidW   = advapi32DLL.NewProc("ConvertStringSidToSidW")
-	procGetLengthSid             = advapi32DLL.NewProc("GetLengthSid")
-	procCreateProcessAsUserW     = advapi32DLL.NewProc("CreateProcessAsUserW")
+	advapi32DLL                   = syscall.NewLazyDLL("advapi32.dll")
+	userenvDLL                    = syscall.NewLazyDLL("userenv.dll")
+	procCreateJobObjectW          = kernel32DLL.NewProc("CreateJobObjectW")
+	procSetInformationJobObject   = kernel32DLL.NewProc("SetInformationJobObject")
+	procAssignProcessToJobObject  = kernel32DLL.NewProc("AssignProcessToJobObject")
+	procInitializeProcThreadAttr  = kernel32DLL.NewProc("InitializeProcThreadAttributeList")
+	procUpdateProcThreadAttr      = kernel32DLL.NewProc("UpdateProcThreadAttribute")
+	procDeleteProcThreadAttr      = kernel32DLL.NewProc("DeleteProcThreadAttributeList")
+	procResumeThread              = kernel32DLL.NewProc("ResumeThread")
+	procCreateProcessW            = kernel32DLL.NewProc("CreateProcessW")
+	procCreateMutexW              = kernel32DLL.NewProc("CreateMutexW")
+	procReleaseMutex              = kernel32DLL.NewProc("ReleaseMutex")
+	procFreeSid                   = advapi32DLL.NewProc("FreeSid")
+	procGetNamedSecurityInfoW     = advapi32DLL.NewProc("GetNamedSecurityInfoW")
+	procSetNamedSecurityInfoW     = advapi32DLL.NewProc("SetNamedSecurityInfoW")
+	procSetEntriesInAclW          = advapi32DLL.NewProc("SetEntriesInAclW")
+	procCreateAppContainerProfile = userenvDLL.NewProc("CreateAppContainerProfile")
+	procDeriveAppContainerSid     = userenvDLL.NewProc("DeriveAppContainerSidFromAppContainerName")
 )
 
 const (
+	appContainerProfileName = "vercel.run.worker.v1"
+	appContainerMutexName   = `Local\vercel-run-ac-v1`
+
+	hresultAlreadyExists = 0x800700B7
+
 	jobObjectBasicUIRestrictions      = 4
 	jobObjectExtendedLimitInformation = 9
 	jobObjectLimitActiveProcess       = 0x00000008
 	jobObjectLimitKillOnJobClose      = 0x00002000
 	jobObjectUILimitAll               = 0x000000FF
 
-	tokenAssignPrimary  = 0x0001
-	tokenDuplicate      = 0x0002
-	tokenQuery          = 0x0008
-	tokenAdjustDefault  = 0x0080
-	tokenIntegrityLevel = 25
-	seGroupIntegrity    = 0x00000020
-	disableMaxPrivilege = 0x00000001
-
-	procThreadAttributeHandleList       = 0x00020002
-	procThreadAttributeMitigationPolicy = 0x00020007
+	procThreadAttributeHandleList           = 0x00020002
+	procThreadAttributeMitigationPolicy     = 0x00020007
+	procThreadAttributeSecurityCapabilities = 0x00020009
 
 	mitigationWin32kDisableAlwaysOn   = uint64(1) << 28
 	mitigationExtPointDisableAlwaysOn = uint64(1) << 32
@@ -56,6 +60,21 @@ const (
 	createUnicodeEnvironment   = 0x00000400
 	extendedStartupInfoPresent = 0x00080000
 	createNoWindow             = 0x08000000
+
+	seFileObject        = 1
+	daclSecurityInfo    = 0x00000004
+	setAccess           = 2
+	trusteeIsSID        = 0
+	trusteeIsUnknown    = 0
+	noInheritance       = 0x0
+	objectInheritAce    = 0x1
+	containerInheritAce = 0x2
+
+	fileGenericRead    = 0x00120089
+	fileGenericWrite   = 0x00120116
+	fileGenericExecute = 0x001200A0
+	fileDeleteChild    = 0x00000040
+	deleteRight        = 0x00010000
 )
 
 type jobObjectBasicLimitInfo struct {
@@ -90,14 +109,27 @@ type jobObjectExtendedLimitInfo struct {
 	PeakJobMemoryUsed     uintptr
 }
 
-type sidAndAttributes struct {
-	Sid        uintptr
-	Attributes uint32
-	_          uint32
+type securityCapabilities struct {
+	AppContainerSid uintptr
+	Capabilities    uintptr
+	CapabilityCount uint32
+	Reserved        uint32
 }
 
-type tokenMandatoryLabel struct {
-	Label sidAndAttributes
+type trusteeW struct {
+	MultipleTrustee          uintptr
+	MultipleTrusteeOperation uint32
+	TrusteeForm              uint32
+	TrusteeType              uint32
+	Name                     uintptr
+}
+
+type explicitAccessW struct {
+	AccessPermissions uint32
+	AccessMode        uint32
+	Inheritance       uint32
+	_                 uint32
+	Trustee           trusteeW
 }
 
 type startupInfoEx struct {
@@ -105,23 +137,23 @@ type startupInfoEx struct {
 	AttributeList unsafe.Pointer
 }
 
-func validateJailChildArgs(args []string) (isPrecompile bool, isInterpret bool, err error) {
+func validateJailChildArgs(args []string) (cacheDir string, isPrecompile bool, isInterpret bool, err error) {
 	switch len(args) {
 	case 0:
-		return false, false, nil
+		return "", false, false, nil
 	case 1:
 		if args[0] == "--interpret" {
-			return false, true, nil
+			return "", false, true, nil
 		}
 	case 2:
 		if args[0] == "--cache" && args[1] != "" {
-			return false, false, nil
+			return args[1], false, false, nil
 		}
 		if args[0] == "--precompile" && args[1] != "" {
-			return true, false, nil
+			return args[1], true, false, nil
 		}
 	}
-	return false, false, fmt.Errorf("unsupported --jail child arguments")
+	return "", false, false, fmt.Errorf("unsupported --jail child arguments")
 }
 
 func buildWindowsCommandLine(exe string, args []string) string {
@@ -173,94 +205,218 @@ func createContainmentJob() (syscall.Handle, error) {
 	return job, nil
 }
 
-func createRestrictedWorkerToken(lowIL bool) (syscall.Token, error) {
-	currProc, err := syscall.GetCurrentProcess()
+func acquireNamedMutex(name string) (syscall.Handle, error) {
+	namePtr, err := syscall.UTF16PtrFromString(name)
 	if err != nil {
 		return 0, err
 	}
-	var selfToken syscall.Token
-	if err := syscall.OpenProcessToken(
-		currProc,
-		tokenDuplicate|tokenAssignPrimary|tokenQuery|tokenAdjustDefault,
-		&selfToken,
-	); err != nil {
-		return 0, fmt.Errorf("OpenProcessToken: %w", err)
-	}
-	defer selfToken.Close()
-
-	// Strip all privileges via DISABLE_MAX_PRIVILEGE. Avoid LUA_TOKEN so
-	// non-interactive service WindowStations (whose DACLs check the caller's
-	// group SID) do not fail kernel32 initialization with STATUS_DLL_INIT_FAILED;
-	// Low Integrity Level below blocks writes to Medium+ objects before DACLs.
-	var restricted syscall.Token
-	r1, _, callErr := procCreateRestrictedToken.Call(
-		uintptr(selfToken),
-		disableMaxPrivilege,
-		0, 0,
-		0, 0,
-		0, 0,
-		uintptr(unsafe.Pointer(&restricted)),
-	)
+	r1, _, callErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
 	if r1 == 0 {
-		return 0, fmt.Errorf("CreateRestrictedToken: %w", callErr)
+		return 0, fmt.Errorf("CreateMutexW: %w", callErr)
 	}
-	ok := false
-	defer func() {
-		if !ok {
-			_ = restricted.Close()
-		}
-	}()
-
-	if lowIL {
-		// Low Integrity Level (S-1-16-4096) enforces NO_WRITE_UP against all
-		// Medium+ files, registry keys, and processes.
-		sidStr, err := syscall.UTF16PtrFromString("S-1-16-4096")
-		if err != nil {
-			return 0, err
-		}
-		var sid uintptr
-		r1, _, callErr = procConvertStringSidToSidW.Call(
-			uintptr(unsafe.Pointer(sidStr)),
-			uintptr(unsafe.Pointer(&sid)),
-		)
-		if r1 == 0 {
-			return 0, fmt.Errorf("ConvertStringSidToSidW(LowIL): %w", callErr)
-		}
-		defer syscall.LocalFree(syscall.Handle(sid))
-
-		sidLen, _, _ := procGetLengthSid.Call(sid)
-		tml := tokenMandatoryLabel{
-			Label: sidAndAttributes{
-				Sid:        sid,
-				Attributes: seGroupIntegrity,
-			},
-		}
-		r1, _, callErr = procSetTokenInformation.Call(
-			uintptr(restricted),
-			tokenIntegrityLevel,
-			uintptr(unsafe.Pointer(&tml)),
-			unsafe.Sizeof(tml)+sidLen,
-		)
-		if r1 == 0 {
-			return 0, fmt.Errorf("SetTokenInformation(LowIL): %w", callErr)
-		}
+	h := syscall.Handle(r1)
+	// WAIT_OBJECT_0 (0) or WAIT_ABANDONED (0x80) both grant ownership.
+	event, err := syscall.WaitForSingleObject(h, 30_000)
+	if err != nil || (event != syscall.WAIT_OBJECT_0 && event != 0x80) {
+		_ = syscall.CloseHandle(h)
+		return 0, fmt.Errorf("WaitForSingleObject(mutex): event=%d err=%v", event, err)
 	}
-	ok = true
-	return restricted, nil
+	return h, nil
 }
 
-func spawnJailedWindowsChild(exe string, childArgs []string, isPrecompile, isInterpret, closeLauncherStdio bool) (int, error) {
+func ensureAppContainerSid() (uintptr, func(), error) {
+	mutex, err := acquireNamedMutex(appContainerMutexName)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() {
+		_, _, _ = procReleaseMutex.Call(uintptr(mutex))
+		_ = syscall.CloseHandle(mutex)
+	}()
+
+	namePtr, err := syscall.UTF16PtrFromString(appContainerProfileName)
+	if err != nil {
+		return 0, nil, err
+	}
+	displayPtr, err := syscall.UTF16PtrFromString("run-sandbox-worker")
+	if err != nil {
+		return 0, nil, err
+	}
+	descPtr, err := syscall.UTF16PtrFromString("Isolated QuickJS Wasm worker")
+	if err != nil {
+		return 0, nil, err
+	}
+
+	var sid uintptr
+	hr, _, _ := procCreateAppContainerProfile.Call(
+		uintptr(unsafe.Pointer(namePtr)),
+		uintptr(unsafe.Pointer(displayPtr)),
+		uintptr(unsafe.Pointer(descPtr)),
+		0,
+		0,
+		uintptr(unsafe.Pointer(&sid)),
+	)
+	if uint32(hr) == hresultAlreadyExists {
+		hr, _, _ = procDeriveAppContainerSid.Call(
+			uintptr(unsafe.Pointer(namePtr)),
+			uintptr(unsafe.Pointer(&sid)),
+		)
+	}
+	if uint32(hr) != 0 || sid == 0 {
+		return 0, nil, fmt.Errorf("CreateAppContainerProfile/DeriveSid failed: hresult=0x%08x", uint32(hr))
+	}
+	return sid, func() {
+		_, _, _ = procFreeSid.Call(sid)
+	}, nil
+}
+
+func grantPathAccess(path string, sid uintptr, accessMask, inheritance uint32) error {
+	pathPtr, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	var oldDACL uintptr
+	var secDesc uintptr
+	r1, _, _ := procGetNamedSecurityInfoW.Call(
+		uintptr(unsafe.Pointer(pathPtr)),
+		seFileObject,
+		daclSecurityInfo,
+		0,
+		0,
+		uintptr(unsafe.Pointer(&oldDACL)),
+		0,
+		uintptr(unsafe.Pointer(&secDesc)),
+	)
+	if r1 != 0 {
+		return fmt.Errorf("GetNamedSecurityInfoW(%s): error=%d", path, r1)
+	}
+	defer syscall.LocalFree(syscall.Handle(secDesc))
+
+	ea := explicitAccessW{
+		AccessPermissions: accessMask,
+		AccessMode:        setAccess,
+		Inheritance:       inheritance,
+		Trustee: trusteeW{
+			TrusteeForm: trusteeIsSID,
+			TrusteeType: trusteeIsUnknown,
+			Name:        sid,
+		},
+	}
+	var newDACL uintptr
+	r1, _, _ = procSetEntriesInAclW.Call(
+		1,
+		uintptr(unsafe.Pointer(&ea)),
+		oldDACL,
+		uintptr(unsafe.Pointer(&newDACL)),
+	)
+	if r1 != 0 {
+		return fmt.Errorf("SetEntriesInAclW(%s): error=%d", path, r1)
+	}
+	defer syscall.LocalFree(syscall.Handle(newDACL))
+
+	r1, _, _ = procSetNamedSecurityInfoW.Call(
+		uintptr(unsafe.Pointer(pathPtr)),
+		seFileObject,
+		daclSecurityInfo,
+		0,
+		0,
+		newDACL,
+		0,
+	)
+	if r1 != 0 {
+		return fmt.Errorf("SetNamedSecurityInfoW(%s): error=%d", path, r1)
+	}
+	return nil
+}
+
+func copyFileAtomic(src, dst string) error {
+	if _, err := os.Stat(dst); err == nil {
+		return nil
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp := fmt.Sprintf("%s.tmp-%d", dst, os.Getpid())
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		if _, statErr := os.Stat(dst); statErr == nil {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// Ensure the AppContainer SID has RX access to the worker binary. If the
+// installed executable lives in a read-only directory where SetNamedSecurityInfoW
+// is denied, stage a copy in %LOCALAPPDATA%\run-aot\ac-bin\ and grant RX there.
+func prepareAppContainerExecutable(exe string, sid uintptr) (string, error) {
+	if err := grantPathAccess(exe, sid, fileGenericRead|fileGenericExecute, noInheritance); err == nil {
+		return exe, nil
+	}
+	localAppData := os.Getenv("LOCALAPPDATA")
+	if localAppData == "" {
+		return "", fmt.Errorf("cannot grant AppContainer RX access to %s and LOCALAPPDATA is unset", exe)
+	}
+	st, err := os.Stat(exe)
+	if err != nil {
+		return "", err
+	}
+	stageDir := filepath.Join(localAppData, "run-aot", "ac-bin", fmt.Sprintf("%d-%d", st.Size(), st.ModTime().UnixNano()))
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		return "", err
+	}
+	stagedExe := filepath.Join(stageDir, filepath.Base(exe))
+	if err := copyFileAtomic(exe, stagedExe); err != nil {
+		return "", err
+	}
+	if err := grantPathAccess(stagedExe, sid, fileGenericRead|fileGenericExecute, noInheritance); err != nil {
+		return "", err
+	}
+	return stagedExe, nil
+}
+
+func spawnJailedWindowsChild(exe string, childArgs []string, cacheDir string, isPrecompile, isInterpret, closeLauncherStdio bool) (int, error) {
 	job, err := createContainmentJob()
 	if err != nil {
 		return 1, err
 	}
 	defer syscall.CloseHandle(job)
 
-	token, err := createRestrictedWorkerToken(!isPrecompile)
+	acSid, freeSid, err := ensureAppContainerSid()
 	if err != nil {
 		return 1, err
 	}
-	defer token.Close()
+	defer freeSid()
+
+	launchExe, err := prepareAppContainerExecutable(exe, acSid)
+	if err != nil {
+		return 1, err
+	}
+	if cacheDir != "" {
+		mask := uint32(fileGenericRead)
+		if isPrecompile {
+			mask = fileGenericRead | fileGenericWrite | fileGenericExecute | fileDeleteChild | deleteRight
+		}
+		if err := grantPathAccess(cacheDir, acSid, mask, objectInheritAce|containerInheritAce); err != nil {
+			return 1, err
+		}
+	}
 
 	stdIn, _ := syscall.GetStdHandle(syscall.STD_INPUT_HANDLE)
 	stdOut, _ := syscall.GetStdHandle(syscall.STD_OUTPUT_HANDLE)
@@ -283,7 +439,7 @@ func spawnJailedWindowsChild(exe string, childArgs []string, isPrecompile, isInt
 	addHandle(stdOut)
 	addHandle(stdErr)
 
-	attrCount := uintptr(1)
+	attrCount := uintptr(2) // SecurityCapabilities (AppContainer 0-cap) + MitigationPolicy
 	if len(inheritHandles) > 0 {
 		attrCount++
 	}
@@ -303,6 +459,24 @@ func spawnJailedWindowsChild(exe string, childArgs []string, isPrecompile, isInt
 		return 1, fmt.Errorf("InitializeProcThreadAttributeList: %w", callErr)
 	}
 	defer procDeleteProcThreadAttr.Call(uintptr(unsafe.Pointer(&attrBuf[0])))
+
+	secCaps := securityCapabilities{
+		AppContainerSid: acSid,
+		Capabilities:    0,
+		CapabilityCount: 0,
+	}
+	r1, _, callErr = procUpdateProcThreadAttr.Call(
+		uintptr(unsafe.Pointer(&attrBuf[0])),
+		0,
+		procThreadAttributeSecurityCapabilities,
+		uintptr(unsafe.Pointer(&secCaps)),
+		unsafe.Sizeof(secCaps),
+		0,
+		0,
+	)
+	if r1 == 0 {
+		return 1, fmt.Errorf("UpdateProcThreadAttribute(SecurityCapabilities): %w", callErr)
+	}
 
 	mitigation := mitigationWin32kDisableAlwaysOn |
 		mitigationExtPointDisableAlwaysOn |
@@ -347,15 +521,15 @@ func spawnJailedWindowsChild(exe string, childArgs []string, isPrecompile, isInt
 	siEx.StartupInfo.StdErr = stdErr
 	siEx.AttributeList = unsafe.Pointer(&attrBuf[0])
 
-	exeUTF16, err := syscall.UTF16PtrFromString(exe)
+	exeUTF16, err := syscall.UTF16PtrFromString(launchExe)
 	if err != nil {
 		return 1, err
 	}
-	cmdUTF16, err := syscall.UTF16PtrFromString(buildWindowsCommandLine(exe, childArgs))
+	cmdUTF16, err := syscall.UTF16PtrFromString(buildWindowsCommandLine(launchExe, childArgs))
 	if err != nil {
 		return 1, err
 	}
-	cwdUTF16, err := syscall.UTF16PtrFromString(filepath.Dir(exe))
+	cwdUTF16, err := syscall.UTF16PtrFromString(filepath.Dir(launchExe))
 	if err != nil {
 		return 1, err
 	}
@@ -367,8 +541,7 @@ func spawnJailedWindowsChild(exe string, childArgs []string, isPrecompile, isInt
 		inheritFlag = 1
 	}
 	flags := uintptr(createSuspended | extendedStartupInfoPresent | createUnicodeEnvironment | createNoWindow)
-	r1, _, callErr = procCreateProcessAsUserW.Call(
-		uintptr(token),
+	r1, _, callErr = procCreateProcessW.Call(
 		uintptr(unsafe.Pointer(exeUTF16)),
 		uintptr(unsafe.Pointer(cmdUTF16)),
 		0,
@@ -380,12 +553,13 @@ func spawnJailedWindowsChild(exe string, childArgs []string, isPrecompile, isInt
 		uintptr(unsafe.Pointer(&siEx.StartupInfo)),
 		uintptr(unsafe.Pointer(&pi)),
 	)
+	runtime.KeepAlive(secCaps)
 	runtime.KeepAlive(mitigation)
 	runtime.KeepAlive(inheritHandles)
 	runtime.KeepAlive(attrBuf)
 	runtime.KeepAlive(emptyEnv)
 	if r1 == 0 {
-		return 1, fmt.Errorf("CreateProcessAsUserW: %w", callErr)
+		return 1, fmt.Errorf("CreateProcessW(AppContainer): %w", callErr)
 	}
 	defer syscall.CloseHandle(pi.Process)
 	defer syscall.CloseHandle(pi.Thread)
@@ -422,7 +596,7 @@ func spawnJailedWindowsChild(exe string, childArgs []string, isPrecompile, isInt
 }
 
 func runWindowsJail(childArgs []string) int {
-	isPrecompile, isInterpret, err := validateJailChildArgs(childArgs)
+	cacheDir, isPrecompile, isInterpret, err := validateJailChildArgs(childArgs)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -432,7 +606,7 @@ func runWindowsJail(childArgs []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	code, err := spawnJailedWindowsChild(exe, childArgs, isPrecompile, isInterpret, true)
+	code, err := spawnJailedWindowsChild(exe, childArgs, cacheDir, isPrecompile, isInterpret, true)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
