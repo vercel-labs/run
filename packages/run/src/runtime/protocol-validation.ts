@@ -198,15 +198,36 @@ type AssertMainToWorkerMessage = (
   value: unknown,
 ) => asserts value is MainToWorkerMessage;
 
-const hasValidBridgeConfiguration = (value: Record<string, unknown>): boolean =>
-  (value.bridgeRequestAccounting === 'attempts' ||
-    value.bridgeRequestAccounting === 'admitted') &&
-  (value.syncBridge === undefined ||
-    value.syncBridge instanceof SharedArrayBuffer) &&
-  (!value.moduleLoader || value.syncBridge !== undefined) &&
-  (!Array.isArray(value.syncHostFunctionNamespaces) ||
-    value.syncHostFunctionNamespaces.length === 0 ||
-    value.syncBridge !== undefined);
+function assertSyncResponse(value: Record<string, unknown>): void {
+  assertExactKeys(value, [
+    'type',
+    'invocationId',
+    'sequence',
+    'success',
+    value.success === true ? 'payload' : 'error',
+    ...(value.dateNowMs === undefined ? [] : ['dateNowMs']),
+  ]);
+  if (
+    !isIdentifier(value.invocationId) ||
+    !isTimestamp(value.sequence) ||
+    !value.sequence ||
+    (value.dateNowMs !== undefined && !isTimestamp(value.dateNowMs)) ||
+    typeof value.success !== 'boolean' ||
+    (value.success
+      ? typeof value.payload !== 'string' || !value.payload
+      : !isSerializableError(value.error))
+  ) {
+    throw invalidMessage('sync-response');
+  }
+}
+
+function validNamespaces(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.every(isIdentifier) &&
+    new Set(value).size === value.length
+  );
+}
 
 const hasValidSourceType = (value: unknown): boolean =>
   value === 'function-body' || value === 'module';
@@ -225,29 +246,27 @@ export const assertMainToWorkerMessage: AssertMainToWorkerMessage = value => {
       'options',
       'source',
       'sourceType',
-      'syncBridge',
       'syncHostFunctionNamespaces',
       'type',
     ]);
     if (
       !isIdentifier(value.invocationId) ||
       typeof value.source !== 'string' ||
-      !Array.isArray(value.hostFunctionNamespaces) ||
-      value.hostFunctionNamespaces.some(item => !isIdentifier(item)) ||
-      new Set(value.hostFunctionNamespaces).size !==
-        value.hostFunctionNamespaces.length ||
-      !Array.isArray(value.syncHostFunctionNamespaces) ||
-      value.syncHostFunctionNamespaces.some(item => !isIdentifier(item)) ||
-      new Set(value.syncHostFunctionNamespaces).size !==
-        value.syncHostFunctionNamespaces.length ||
+      !validNamespaces(value.hostFunctionNamespaces) ||
+      !validNamespaces(value.syncHostFunctionNamespaces) ||
       typeof value.moduleLoader !== 'boolean' ||
       !hasValidSourceType(value.sourceType) ||
-      !hasValidBridgeConfiguration(value) ||
+      (value.bridgeRequestAccounting !== 'attempts' &&
+        value.bridgeRequestAccounting !== 'admitted') ||
       !isDeterminism(value.determinism) ||
       !isRunOptions(value.options)
     ) {
       throw invalidMessage('run');
     }
+    return;
+  }
+  if (value.type === 'sync-response') {
+    assertSyncResponse(value);
     return;
   }
   if (value.type === 'bridge-response') {
@@ -264,6 +283,32 @@ export const assertMainToWorkerMessage: AssertMainToWorkerMessage = value => {
   throw invalidMessage('main-to-worker');
 };
 
+function assertSyncRequest(value: Record<string, unknown>): void {
+  assertExactKeys(value, [
+    'type',
+    'invocationId',
+    'sequence',
+    'requestIndex',
+    'kind',
+    'name',
+    'payload',
+  ]);
+  if (
+    !isIdentifier(value.invocationId) ||
+    !isTimestamp(value.sequence) ||
+    !value.sequence ||
+    !isTimestamp(value.requestIndex) ||
+    !value.requestIndex ||
+    (value.kind !== 1 && value.kind !== 2 && value.kind !== 3) ||
+    typeof value.name !== 'string' ||
+    Buffer.byteLength(value.name) > 1024 ||
+    typeof value.payload !== 'string' ||
+    !value.payload
+  ) {
+    throw invalidMessage('sync-request');
+  }
+}
+
 type AssertWorkerToMainMessage = (
   value: unknown,
 ) => asserts value is WorkerToMainMessage;
@@ -271,6 +316,23 @@ type AssertWorkerToMainMessage = (
 export const assertWorkerToMainMessage: AssertWorkerToMainMessage = value => {
   if (!isRecord(value) || typeof value.type !== 'string') {
     throw invalidMessage('worker-to-main');
+  }
+  if (value.type === 'sync-request') {
+    assertSyncRequest(value);
+    return;
+  }
+  if (value.type === 'console') {
+    assertExactKeys(value, ['type', 'invocationId', 'line', 'stream']);
+    if (
+      !isIdentifier(value.invocationId) ||
+      (value.stream !== 'stdout' && value.stream !== 'stderr') ||
+      typeof value.line !== 'string' ||
+      !value.line.endsWith('\n') ||
+      /\p{Cc}/u.test(value.line.slice(0, -1).replaceAll('\t', ''))
+    ) {
+      throw invalidMessage('console');
+    }
+    return;
   }
   if (value.type === 'host-function-request') {
     assertHostFunctionRequest(value);

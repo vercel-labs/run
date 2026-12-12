@@ -44,15 +44,29 @@ and its credentials stay in your application.
 
 ## Features
 
-- Every invocation gets a fresh QuickJS context in a worker thread, with no
+- Every invocation gets a fresh QuickJS context in a separate process, with no
   ambient Node.js, filesystem, module, or network access.
 - A host function can interrupt a run for approval or authentication. The run
   resumes without repeating host calls that already completed.
 - Time, memory, result size, and concurrency are capped, per run or per runner.
 
 `run` is for sandboxed JavaScript computation inside an application. Workloads
-that need an operating system, package installation, or process-level isolation
+that need an operating system, package installation, or VM-level isolation
 should use Vercel Sandbox.
+
+## Runtime requirements
+
+The package ships native executables for Linux, Windows and macOS on x64 and
+arm64. Linux requires `/usr/bin/bwrap` (Bubblewrap with `--disable-userns`)
+and permission to create user and network namespaces. If jail setup fails,
+execution fails; there is no unjailed Linux fallback. Windows and macOS run a
+separate process without the Linux jail. Do not use those paths as equivalent
+isolation for mutually untrusted tenants.
+
+Keep the installed package alongside bundled server code, or copy the matching
+`dist/bin/run-<platform>-<arch>` executable (`.exe` on Windows) into `../bin`
+relative to the ESM bundle. Preserve executable permissions. The host must allow
+child processes. No Go toolchain is needed at runtime.
 
 ## Documentation
 
@@ -62,16 +76,16 @@ Start with the [introduction](content/docs/introduction/index.mdx), then the
 
 ## Development
 
-`pnpm test:watch` runs tests directly against TypeScript source, including the
-embedded worker and guest serialization code. Source edits rerun affected tests
-without a package build or a `dist` directory. Use `pnpm --filter run test:node`
-for a single source test run.
+Install Go 1.24 or later before building or testing. `pnpm --filter run test:node`
+builds the host executable from `packages/run/native` and embeds the pinned
+QuickJS Wasm. Restart `pnpm test:watch` after changing Go code. The release
+build cross-compiles all six executables with CGO disabled.
 
 `pnpm test` runs the source suite, then builds and runs the full suite against
-the shipped worker bundle, including hardening and package distribution tests.
+the packaged native runner, including hardening and package distribution tests.
 `pnpm --filter run test:package` (also `test:hardening`) runs this build-backed
 suite directly. Bare `vitest` commands use the source setup; `--mode package`
-selects the built worker and requires a package build first.
+selects the built runner and requires a package build first.
 
 `pnpm check` runs formatting, static analysis, and the fail-closed banned-pattern
 security scan. A local `@banned-pattern-ignore` is accepted only when it states

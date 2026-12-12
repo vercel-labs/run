@@ -49,7 +49,7 @@ for (let index = 0; index < iterations; index += 1) {
     try {
       await run({ source: "throw new Error('expected');" });
     } catch (error) {
-      if (error?.code !== 'RUN_ERROR') {
+      if (error?.code !== 'RUN_USER_SOURCE_ERROR') {
         throw error;
       }
       rejected = true;
@@ -119,8 +119,7 @@ for (let index = 0; index < iterations; index += 1) {
   } else {
     try {
       await run({
-        // Leave enough wall-clock budget for the worker's QuickJS interrupt
-        // handler to dispose the context cleanly before the host deadline.
+        // Exercise the wall deadline independently of the guest CPU limit.
         limits: { timeoutMs: 100 },
         source: 'while (true) {}',
       });
@@ -135,7 +134,11 @@ for (let index = 0; index < iterations; index += 1) {
 
   if (index % 100 === 0) {
     const diagnostics = getRuntimeDiagnostics();
-    if (diagnostics.activeInvocations !== 0) {
+    if (
+      diagnostics.activeInvocations !== 0 ||
+      diagnostics.idleWorkers !== 0 ||
+      diagnostics.terminatingWorkers !== 0
+    ) {
       throw new Error(`Runtime capacity leaked at iteration ${index}.`);
     }
   }
@@ -147,6 +150,7 @@ const diagnostics = getRuntimeDiagnostics();
 eventLoop.disable();
 if (
   diagnostics.activeInvocations !== 0 ||
+  diagnostics.idleWorkers !== 0 ||
   diagnostics.destroyedIdleWorkers !== 0 ||
   diagnostics.terminatingWorkers !== 0
 ) {

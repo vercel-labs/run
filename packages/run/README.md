@@ -12,6 +12,20 @@ Host functions can be any normal JavaScript or TypeScript functions. They can
 also interrupt execution for approval or authentication and resume later without
 repeating already invoked host functions.
 
+## Runtime requirements
+
+The package ships native executables for Linux, Windows and macOS on x64 and
+arm64. Linux requires `/usr/bin/bwrap` (Bubblewrap with `--disable-userns`)
+and permission to create user and network namespaces. If jail setup fails,
+execution fails; there is no unjailed Linux fallback. Windows and macOS run a
+separate process without the Linux jail. Do not use those paths as equivalent
+isolation for mutually untrusted tenants.
+
+Keep the installed package alongside bundled server code, or copy the matching
+`dist/bin/run-<platform>-<arch>` executable (`.exe` on Windows) into `../bin`
+relative to the ESM bundle. Preserve executable permissions. The host must allow
+child processes. No Go toolchain is needed at runtime.
+
 ## Install
 
 ```sh
@@ -43,7 +57,7 @@ if (result.status === 'completed') {
 }
 ```
 
-Each run uses a fresh QuickJS context inside a worker thread. Top-level `await`
+Each run uses a fresh QuickJS context inside a one-shot native process. Top-level `await`
 and `return` are supported in `source`.
 
 ## Host functions
@@ -345,7 +359,7 @@ All limits must be positive integers no greater than `2_147_483_647`. Values
 above this ceiling are rejected instead of being passed to platform APIs that
 cannot represent them safely. The process-wide worker cap rejects excess
 invocations with `RunConcurrencyError`; `run` does not retain an unbounded
-queue. The cap and worker pool are shared by every runner and by packages such
+queue. The cap is shared by every runner and by packages such
 as `@ai-sdk/code-mode` in the same process.
 
 ## Continuations
@@ -538,6 +552,12 @@ Columns are reported by QuickJS. Stacks belonging to `Error` objects returned
 as ordinary data are not transferred; this stack behavior applies to errors
 that escape execution.
 
-Workers that cannot reach a verified clean state after abort, timeout, protocol
-failure, or detached work are retired. Every invocation receives a fresh
-QuickJS context, including invocations on reused worker threads.
+Every invocation and continuation resume owns a new process. Its startup counts
+toward the wall deadline. The host waits for process closure before releasing
+capacity. Guest memory limits do not cap total process memory. Enforce deployment
+CPU, process count and memory quotas separately.
+
+The transport limits each encoded JSON frame (including escaping and runtime
+setup) to 64 MiB even when a higher per-field limit is configured. Console
+arguments are rendered in the guest and joined with spaces, not formatted with
+Node's substitution rules. The guest timezone is UTC.

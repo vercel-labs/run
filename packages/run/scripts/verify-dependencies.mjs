@@ -63,6 +63,22 @@ const inventory = await Promise.all(
   }),
 );
 
+const goModule = await readFile(
+  new URL('../native/go.mod', import.meta.url),
+  'utf8',
+);
+const wazero = {
+  license: 'Apache-2.0',
+  name: 'github.com/tetratelabs/wazero',
+  version: 'v1.10.1',
+};
+if (
+  !goModule.split(/\r?\n/u).includes(`require ${wazero.name} ${wazero.version}`)
+) {
+  throw new Error('Unexpected embedded wazero version.');
+}
+inventory.push(wazero);
+
 process.stdout.write(
   `${JSON.stringify(
     {

@@ -22,19 +22,26 @@ const state = {
   ledger: [
     {
       bindingName: 'tools.pause',
-      inputJson: '',
+      inputJson: '[[]]',
       interruptionId: 'interrupt-1',
-      payload: { kind: 'pause' },
+      payloadJson: '[null]',
       status: 'interrupted',
     },
   ],
   logicalRunId: '03'.repeat(16),
-  runtime: 'run-replay-v1',
+  runtime: 'run-replay-v2',
   scopeHash: '02'.repeat(32),
+  serde: 'run-js-v1',
   source: 'return await tools.pause();',
-  version: 1,
+  version: 2,
 };
 
+assertContinuationState(
+  state,
+  state.source,
+  state.scopeHash,
+  normalizeOptions(),
+);
 const codec = createSignedContinuationCodec({ secret: 's'.repeat(32) });
 const token = codec.encode(state);
 let tokenRejections = 0;
@@ -43,6 +50,18 @@ let protocolRejections = 0;
 let protocolMutationRejections = 0;
 const startedAt = performance.now();
 const validProtocolMessages = [
+  {
+    direction: 'worker',
+    value: {
+      invocationId: 'run-a',
+      kind: 1,
+      name: 'tools.echo',
+      payload: '[[]]',
+      requestIndex: 1,
+      sequence: 1,
+      type: 'sync-request',
+    },
+  },
   {
     direction: 'main',
     value: { invocationId: 'run-a', type: 'cancel' },
@@ -58,10 +77,20 @@ const validProtocolMessages = [
       inputJson: 'null',
       invocationId: 'run-a',
       requestId: 'request-a',
+      requestIndex: 1,
       type: 'host-function-request',
     },
   },
 ];
+
+// A broken seed would make every mutation look like a successful rejection.
+for (const { direction, value } of validProtocolMessages) {
+  if (direction === 'main') {
+    assertMainToWorkerMessage(value);
+  } else {
+    assertWorkerToMainMessage(value);
+  }
+}
 
 for (let iteration = 0; iteration < iterations; iteration += 1) {
   const index = next() % token.length;
@@ -82,7 +111,7 @@ for (let iteration = 0; iteration < iterations; iteration += 1) {
   const malformedState = structuredClone(state);
   switch (next() % 6) {
     case 0: {
-      malformedState.version = 2;
+      malformedState.version = 1;
       break;
     }
     case 1: {

@@ -18,8 +18,7 @@ create parallel host function requests with `Promise.all()`. The
 `maxInFlightBridgeRequests` limit controls how many of those requests may
 remain active at once.
 
-Each active sandbox invocation occupies one worker from the process-wide worker
-pool. The worker cap controls how many invocations may execute simultaneously
+Each active sandbox invocation starts a new worker process. The worker cap controls how many invocations may execute simultaneously
 across every runner in the process.
 
 `run` does not maintain an unbounded waiting queue. When the worker cap is

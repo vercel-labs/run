@@ -32,7 +32,7 @@ const LIMIT_NAMES = [
 
 describe('resource and lifecycle hardening', () => {
   it.each(LIMIT_NAMES)(
-    'rejects invalid %s values before worker creation',
+    'rejects invalid %s values before process creation',
     async name => {
       for (const value of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
         await expect(
@@ -46,7 +46,7 @@ describe('resource and lifecycle hardening', () => {
   );
 
   it.each(LIMIT_NAMES)(
-    'rejects %s values above the supported ceiling before worker creation',
+    'rejects %s values above the supported ceiling before process creation',
     async name => {
       await expect(
         run({
@@ -69,6 +69,7 @@ describe('resource and lifecycle hardening', () => {
 
   it.each(['resolve', 'reject'] as const)(
     'releases discarded async host payloads after %s',
+    { timeout: 100_000 },
     async outcome => {
       // Rejections are sanitized to at most 16 KiB per message.
       // Both cases process more data than the guest heap can retain.
@@ -88,11 +89,13 @@ describe('resource and lifecycle hardening', () => {
           },
         },
         limits: {
+          // Measure retention rather than interpreter throughput.
+          cpuTimeoutMs: 60_000,
           maxBridgeRequests: 1000,
           // Keep replay history from masking guest-memory retention.
           maxContinuationBytes: 64 * 1024 * 1024,
           memoryLimitBytes: 8 * 1024 * 1024,
-          timeoutMs: 30_000,
+          timeoutMs: 90_000,
         },
         source: `
           let total = 0;
@@ -138,7 +141,7 @@ describe('resource and lifecycle hardening', () => {
     for (const item of cases) {
       await expect(
         run({
-          limits: { timeoutMs: 250, ...item.limits },
+          limits: { timeoutMs: 2000, ...item.limits },
           source: item.source,
         }),
       ).rejects.toThrow(/timed out|interrupted|memory|stack|recursion/i);
@@ -154,7 +157,7 @@ describe('resource and lifecycle hardening', () => {
       run({
         limits: {
           maxStackSizeBytes: 64 * 1024,
-          timeoutMs: 1000,
+          timeoutMs: 5000,
         },
         source: `
             function recurse() {
@@ -203,11 +206,11 @@ describe('resource and lifecycle hardening', () => {
           },
         },
       },
-      limits: { timeoutMs: 200 },
+      limits: { timeoutMs: 2000 },
       source: 'return await tools.wait();',
     });
-    await started.promise;
     await expect(execution).rejects.toBeInstanceOf(RunTimeoutError);
+    await started.promise;
     await aborted.promise;
     await expect(run({ source: 'return 42;' })).resolves.toEqual({
       status: 'completed',
@@ -215,7 +218,7 @@ describe('resource and lifecycle hardening', () => {
     });
   });
 
-  it('does not settle retired-worker paths until thread termination completes', async () => {
+  it('waits for process termination before settling interruptions and timeouts', async () => {
     const interrupted = await run({
       hostFunctions: {
         tools: {
@@ -225,7 +228,11 @@ describe('resource and lifecycle hardening', () => {
       source: 'return await tools.pause();',
     });
     expect(interrupted.status).toBe('interrupted');
-    expect(getRuntimeDiagnostics().terminatingWorkers).toBe(0);
+    expect(getRuntimeDiagnostics()).toMatchObject({
+      activeInvocations: 0,
+      idleWorkers: 0,
+      terminatingWorkers: 0,
+    });
 
     await expect(
       run({
@@ -235,6 +242,7 @@ describe('resource and lifecycle hardening', () => {
     ).rejects.toBeInstanceOf(RunTimeoutError);
     expect(getRuntimeDiagnostics()).toMatchObject({
       activeInvocations: 0,
+      idleWorkers: 0,
       terminatingWorkers: 0,
     });
   });

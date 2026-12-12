@@ -1,119 +1,84 @@
+import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
-import {
-  SyncBridgeHeader,
-  SyncBridgeRequestKind,
-  createSyncBridgeBuffer,
-  getSyncBridgeViews,
-  readSyncBridgeRequest,
-  readSyncBridgeResponse,
-  writeSyncBridgeRequest,
-  writeSyncBridgeResponse,
-} from './sync-bridge-protocol.js';
+import { encodeFrame, FrameReader, launchCommand } from './process-worker.js';
+import { assertWorkerToMainMessage } from './protocol-validation.js';
 
-describe('synchronous bridge protocol', () => {
-  it.each([undefined, 0, 1_700_000_000_000, Number.MAX_SAFE_INTEGER])(
-    'round-trips response timestamps (%s) without changing payload capacity',
-    dateNowMs => {
-      const buffer = createSyncBridgeBuffer(128, 128);
-      const timing = dateNowMs === undefined ? undefined : { dateNowMs };
-      for (const response of [
-        { ...timing, payload: '1', sequence: 1, success: true as const },
-        {
-          ...timing,
-          error: { message: 'failed', name: 'Error' },
-          sequence: 2,
-          success: false as const,
-        },
-      ]) {
-        writeSyncBridgeResponse(buffer, response);
-        expect(readSyncBridgeResponse(buffer, response.sequence)).toEqual(
-          response,
-        );
-      }
+const request = {
+  invocationId: 'run-1',
+  kind: 1,
+  name: 'tools.echo',
+  payload: '["é🌑"]',
+  requestIndex: 2,
+  sequence: 1,
+  type: 'sync-request',
+};
+
+describe('standalone process transport', () => {
+  it('handles every split of two coalesced messages including multibyte text', () => {
+    const response = {
+      dateNowMs: Number.MAX_SAFE_INTEGER,
+      invocationId: 'run-1',
+      payload: '[42]',
+      sequence: 1,
+      success: true,
+      type: 'sync-response',
+    };
+    const data = Buffer.concat([encodeFrame(request), encodeFrame(response)]);
+    for (let split = 0; split <= data.length; split += 1) {
+      const reader = new FrameReader();
+      expect([
+        ...reader.read(data.subarray(0, split)),
+        ...reader.read(data.subarray(split)),
+      ]).toEqual([request, response]);
+      reader.finish();
+    }
+  });
+  it('rejects every incomplete frame at EOF', () => {
+    const data = encodeFrame(request);
+    for (let i = 1; i < data.length; i += 1) {
+      const reader = new FrameReader();
+      expect([...reader.read(data.subarray(0, i))]).toEqual([]);
+      expect(() => reader.finish()).toThrow();
+    }
+  });
+  it.each(['00000000', '04000001', 'ffffffff', '00000001ff', '000000017b'])(
+    'rejects invalid frame %s',
+    hex => {
+      expect(() => [
+        ...new FrameReader().read(Buffer.from(hex, 'hex')),
+      ]).toThrow();
     },
   );
-
-  it.each([Number.NaN, Infinity, -2, 1.5, Number.MAX_SAFE_INTEGER + 1])(
-    'rejects an invalid response timestamp (%s)',
-    dateNowMs => {
-      const buffer = createSyncBridgeBuffer(128, 128);
-      writeSyncBridgeResponse(buffer, {
-        dateNowMs,
-        payload: '1',
-        sequence: 1,
-        success: true,
-      });
-      expect(() => readSyncBridgeResponse(buffer, 1)).toThrow(
-        'Invalid synchronous bridge response header',
-      );
-    },
-  );
-
-  it('round-trips bounded requests and responses', () => {
-    const buffer = createSyncBridgeBuffer(128, 128);
-    writeSyncBridgeRequest(buffer, {
-      kind: SyncBridgeRequestKind.HostFunction,
-      name: 'fs.readFile',
-      payload: '["/value"]',
-      requestIndex: 3,
-      sequence: 1,
-    });
-    expect(readSyncBridgeRequest(buffer)).toEqual({
-      kind: SyncBridgeRequestKind.HostFunction,
-      name: 'fs.readFile',
-      payload: '["/value"]',
-      requestIndex: 3,
-      sequence: 1,
-    });
-
-    writeSyncBridgeResponse(buffer, {
-      payload: '"contents"',
-      sequence: 1,
-      success: true,
-    });
-    expect(readSyncBridgeResponse(buffer, 1)).toEqual({
-      payload: '"contents"',
-      sequence: 1,
-      success: true,
-    });
+  it('accepts only exact synchronous request shapes', () => {
+    expect(() => assertWorkerToMainMessage(request)).not.toThrow();
+    for (const mutation of [
+      { kind: 4 },
+      { sequence: 0 },
+      { sequence: 1.5 },
+      { requestIndex: -1 },
+      { payload: null },
+      { name: 'é'.repeat(513) },
+      { extra: true },
+    ]) {
+      expect(() =>
+        assertWorkerToMainMessage({ ...request, ...mutation }),
+      ).toThrow();
+    }
   });
-
-  it('rejects malformed headers and forged sequence numbers', () => {
-    const buffer = createSyncBridgeBuffer(128, 128);
-    writeSyncBridgeRequest(buffer, {
-      kind: SyncBridgeRequestKind.HostFunction,
-      name: 'values.read',
-      payload: '[]',
-      requestIndex: 1,
-      sequence: 1,
+  it('selects the Linux jail without a direct-exec fallback', () => {
+    expect(launchCommand('linux', '/path/runner')).toMatchObject({
+      args: expect.arrayContaining([
+        '--unshare-all',
+        '--clearenv',
+        '--remount-ro',
+        '--disable-userns',
+        '--cap-drop',
+      ]),
+      command: '/usr/bin/bwrap',
     });
-    const { header } = getSyncBridgeViews(buffer);
-    Atomics.store(header, SyncBridgeHeader.Reserved, 1);
-    expect(() => readSyncBridgeRequest(buffer)).toThrow(
-      'Invalid synchronous bridge request header',
-    );
-
-    writeSyncBridgeResponse(buffer, {
-      payload: '1',
-      sequence: 2,
-      success: true,
-    });
-    expect(() => readSyncBridgeResponse(buffer, 1)).toThrow(
-      'Invalid synchronous bridge response header',
-    );
-  });
-
-  it('rejects oversized payloads before publishing them', () => {
-    const buffer = createSyncBridgeBuffer(1, 1);
-    const { bytes } = getSyncBridgeViews(buffer);
-    expect(() =>
-      writeSyncBridgeRequest(buffer, {
-        kind: SyncBridgeRequestKind.HostFunction,
-        name: 'values.read',
-        payload: 'x'.repeat(bytes.byteLength),
-        requestIndex: 1,
-        sequence: 1,
-      }),
-    ).toThrow('exceeds the synchronous bridge capacity');
+    expect(
+      launchCommand('win32', String.raw`C:\Program Files\run.exe`),
+    ).toEqual({ args: [], command: String.raw`C:\Program Files\run.exe` });
+    expect(() => launchCommand('unknown', 'runner')).toThrow();
   });
 });

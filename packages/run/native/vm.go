@@ -1,0 +1,191 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	_ "embed"
+	"math"
+
+	"github.com/tetratelabs/wazero"
+	"github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
+)
+
+//go:embed quickjs.wasm
+var quickJS []byte
+
+// QuickJS-WASI handles and wasm_malloc addresses are wasm32 pointers. The
+// one-shot module owns all long-lived handles. Free per-call temporaries so
+// that loops over host functions do not exhaust the configured memory limit.
+type vm struct {
+	module                                                            api.Module
+	context                                                           context.Context
+	global, undefined, reset, register, trusted, serialize, formatter uint64
+}
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func (w *worker) init(r wazero.Runtime) {
+	ctx := w.ctx
+	_, err := wasi_snapshot_preview1.Instantiate(ctx, r)
+	must(err)
+	_, err = r.NewHostModuleBuilder("env").
+		NewFunctionBuilder().WithFunc(func(uint32, uint32) uint32 { return 0 }).Export("host_get_timezone_offset").
+		NewFunctionBuilder().WithFunc(func() uint32 { w.check(); return 0 }).Export("host_interrupt").
+		NewFunctionBuilder().WithFunc(func(uint32, uint32, uint32) {}).Export("host_promise_rejection").
+		NewFunctionBuilder().WithFunc(w.normalize).Export("host_module_normalize").
+		NewFunctionBuilder().WithFunc(w.load).Export("host_module_load").
+		NewFunctionBuilder().WithFunc(w.hostCall).Export("host_call").Instantiate(ctx)
+	must(err)
+	compiled, err := r.CompileModule(ctx, quickJS)
+	must(err)
+	// No inherited environment, descriptors, arguments or filesystem access.
+	w.module, err = r.InstantiateModule(ctx, compiled, wazero.NewModuleConfig().WithStartFunctions("_initialize"))
+	must(err)
+	w.context = ctx
+	if w.call("qjs_init") != 0 {
+		panic("QuickJS initialization failed")
+	}
+	w.call("qjs_set_memory_limit", uint64(w.Options.MemoryLimitBytes))
+	w.call("qjs_set_max_stack_size", uint64(min(512<<10, w.Options.MaxStackSizeBytes)))
+	w.call("qjs_set_interrupt_handler", 1)
+	if w.ModuleLoader {
+		w.call("qjs_set_module_loader", 1)
+	}
+	w.global = w.handle("qjs_get_global")
+	w.undefined = w.handle("qjs_get_undefined")
+}
+
+// Traps unwind to run(), never to a host-visible stack trace. Re-entering the
+// guest during host_call requires a new exported function instance per call.
+func (v *vm) call(name string, args ...uint64) uint64 {
+	res, err := v.module.ExportedFunction(name).Call(v.context, args...)
+	must(err)
+	if len(res) == 0 {
+		return 0
+	}
+	return res[0]
+}
+
+func (v *vm) handle(name string, args ...uint64) uint64 {
+	p := v.call(name, args...)
+	if p == 0 {
+		panic("QuickJS allocation failed")
+	}
+	return p
+}
+
+func (v *vm) drop(p uint64) { v.call("qjs_free_value", p) }
+
+func (v *vm) free(p uint64) { v.call("wasm_free", p) }
+
+func (v *vm) put(s string) uint64 {
+	p := v.handle("wasm_malloc", uint64(len(s)+1))
+	if !v.module.Memory().WriteString(uint32(p), s) || !v.module.Memory().WriteByte(uint32(p)+uint32(len(s)), 0) {
+		panic("out of bounds")
+	}
+	return p
+}
+
+func (v *vm) read(p, n uint32) []byte {
+	b, ok := v.module.Memory().Read(p, n)
+	if !ok {
+		panic("out of bounds")
+	}
+	return b
+}
+
+func (v *vm) ptr(p uint32) uint64 {
+	x, ok := v.module.Memory().ReadUint32Le(p)
+	if !ok || x == 0 {
+		panic("invalid pointer")
+	}
+	return uint64(x)
+}
+
+func (v *vm) cstring(p uint32) string {
+	b := v.read(p, v.module.Memory().Size()-p)
+	n := bytes.IndexByte(b, 0)
+	if n < 0 {
+		panic("unterminated string")
+	}
+	return string(b[:n])
+}
+
+func (v *vm) text(h uint64, maxBytes uint32) string {
+	size := v.handle("wasm_malloc", 4)
+	defer v.free(size)
+	p := v.handle("qjs_get_string_len", h, size)
+	defer v.call("qjs_free_cstring", p)
+	n, ok := v.module.Memory().ReadUint32Le(uint32(size))
+	if !ok || n > maxBytes {
+		panic("string exceeds limit")
+	}
+	return string(v.read(uint32(p), n))
+}
+
+func (v *vm) str(s string) uint64 {
+	p := v.put(s)
+	defer v.free(p)
+	return v.handle("qjs_new_string", p, uint64(len(s)))
+}
+
+func (v *vm) number(n int64) uint64 { return v.handle("qjs_new_number", math.Float64bits(float64(n))) }
+
+func (v *vm) function(s string) uint64 {
+	p := v.put(s)
+	defer v.free(p)
+	return v.handle("qjs_new_host_function", p, uint64(len(s)), 0)
+}
+
+func (v *vm) get(obj uint64, key string) uint64 {
+	p := v.put(key)
+	defer v.free(p)
+	return v.handle("qjs_get_prop_string", obj, p)
+}
+
+// qjs_set_prop_string retains its own reference. Consume the input handle.
+func (v *vm) set(obj uint64, key string, value uint64) {
+	p := v.put(key)
+	defer v.free(p)
+	v.call("qjs_set_prop_string", obj, p, value)
+	v.drop(value)
+}
+
+func (v *vm) newError(msg string) uint64 {
+	h := v.handle("qjs_new_error")
+	v.set(h, "message", v.str(msg))
+	return h
+}
+
+func (v *vm) throw(msg string) uint32 {
+	h := v.newError(msg)
+	v.call("qjs_throw", h)
+	v.drop(h)
+	return 0
+}
+
+func (v *vm) eval(source, file string, flags uint64) uint64 {
+	code := v.put(source)
+	defer v.free(code)
+	name := v.put(file)
+	defer v.free(name)
+	return v.handle("qjs_eval", code, uint64(len(source)), name, flags)
+}
+
+func (v *vm) invoke(fn uint64, args ...uint64) uint64 {
+	p := v.handle("wasm_malloc", uint64(len(args)*4))
+	defer v.free(p)
+	for i, h := range args {
+		if !v.module.Memory().WriteUint32Le(uint32(p)+uint32(4*i), uint32(h)) {
+			panic("out of bounds")
+		}
+	}
+	return v.handle("qjs_call", fn, v.undefined, uint64(len(args)), p)
+}
+
+func (v *vm) exception(h uint64) bool { return v.call("qjs_is_exception", h) != 0 }

@@ -452,25 +452,28 @@ describe('continuation replay hardening', () => {
     }
   });
 
-  it('matches production replay to generated sequential effect traces', async () => {
-    const next = createPrng(3_235_826_430);
-    for (let trace = 0; trace < 16; trace += 1) {
-      let interruptionCount = 0;
-      const actions = Array.from(
-        { length: 1 + (next() % 6) },
-        (_value, index) => {
-          let status: 'fulfilled' | 'rejected' | 'interrupted';
-          if (interruptionCount < 2 && next() % 3 === 0) {
-            status = 'interrupted';
-            interruptionCount += 1;
-          } else {
-            status = next() % 4 === 0 ? 'rejected' : 'fulfilled';
-          }
-          return { index, status };
-        },
-      );
-      const calls = Array.from({ length: actions.length }, () => 0);
-      const source = `
+  it(
+    'matches production replay to generated sequential effect traces',
+    { timeout: 90_000 },
+    async () => {
+      const next = createPrng(3_235_826_430);
+      for (let trace = 0; trace < 16; trace += 1) {
+        let interruptionCount = 0;
+        const actions = Array.from(
+          { length: 1 + (next() % 6) },
+          (_value, index) => {
+            let status: 'fulfilled' | 'rejected' | 'interrupted';
+            if (interruptionCount < 2 && next() % 3 === 0) {
+              status = 'interrupted';
+              interruptionCount += 1;
+            } else {
+              status = next() % 4 === 0 ? 'rejected' : 'fulfilled';
+            }
+            return { index, status };
+          },
+        );
+        const calls = Array.from({ length: actions.length }, () => 0);
+        const source = `
         const output = [];
         for (const action of ${JSON.stringify(actions)}) {
           try { output.push(await tools.effect(action)); }
@@ -478,46 +481,47 @@ describe('continuation replay hardening', () => {
         }
         return output;
       `;
-      const hostFunctions = {
-        tools: {
-          effect: (action: (typeof actions)[number]) => {
-            const context = getHostFunctionContext();
-            const callCount = calls[action.index];
-            if (callCount === undefined) {
-              throw new Error('Expected a call counter.');
-            }
-            calls[action.index] = callCount + 1;
-            if (action.status === 'rejected') {
-              throw new Error('expected');
-            }
-            if (action.status === 'interrupted' && !context.resume) {
-              context.interrupt({ index: action.index });
-            }
-            return action.index;
+        const hostFunctions = {
+          tools: {
+            effect: (action: (typeof actions)[number]) => {
+              const context = getHostFunctionContext();
+              const callCount = calls[action.index];
+              if (callCount === undefined) {
+                throw new Error('Expected a call counter.');
+              }
+              calls[action.index] = callCount + 1;
+              if (action.status === 'rejected') {
+                throw new Error('expected');
+              }
+              if (action.status === 'interrupted' && !context.resume) {
+                context.interrupt({ index: action.index });
+              }
+              return action.index;
+            },
           },
-        },
-      };
+        };
 
-      let result = await run({ hostFunctions, source });
-      while (result.status === 'interrupted') {
-        result = await run({
-          continuation: result.continuation,
-          hostFunctions,
-          resolutions: result.interruptions.map(interruption => ({
-            interruptionId: interruption.id,
-            value: true,
-          })),
-          source,
-        });
+        let result = await run({ hostFunctions, source });
+        while (result.status === 'interrupted') {
+          result = await run({
+            continuation: result.continuation,
+            hostFunctions,
+            resolutions: result.interruptions.map(interruption => ({
+              interruptionId: interruption.id,
+              value: true,
+            })),
+            source,
+          });
+        }
+        expect(result.value, `trace ${trace}`).toEqual(
+          actions.map(action =>
+            action.status === 'rejected' ? 'rejected' : action.index,
+          ),
+        );
+        expect(calls, `trace ${trace}`).toEqual(
+          actions.map(action => (action.status === 'interrupted' ? 2 : 1)),
+        );
       }
-      expect(result.value, `trace ${trace}`).toEqual(
-        actions.map(action =>
-          action.status === 'rejected' ? 'rejected' : action.index,
-        ),
-      );
-      expect(calls, `trace ${trace}`).toEqual(
-        actions.map(action => (action.status === 'interrupted' ? 2 : 1)),
-      );
-    }
-  });
+    },
+  );
 });

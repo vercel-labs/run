@@ -64,6 +64,23 @@ results.interruptAndReplayMs = await measureMany(
   },
 );
 
+// Report measurements even when the new process backend misses an existing
+// worker budget. Keep the budgets and the nonzero exit status unchanged.
+process.stdout.write(
+  `${JSON.stringify(
+    {
+      budgets,
+      iterations,
+      memory: process.memoryUsage(),
+      node: process.version,
+      platform: `${process.platform}-${process.arch}`,
+      results,
+    },
+    null,
+    2,
+  )}\n`,
+);
+
 assertBudget('cold run', results.coldRunMs, budgets.coldRunMs);
 assertBudget('warm run p99', results.warmRunMs.p99, budgets.warmRunP99Ms);
 assertBudget(
@@ -80,21 +97,6 @@ assertBudget(
   'interrupt and replay p99',
   results.interruptAndReplayMs.p99,
   budgets.interruptAndReplayP99Ms,
-);
-
-process.stdout.write(
-  `${JSON.stringify(
-    {
-      budgets,
-      iterations,
-      memory: process.memoryUsage(),
-      node: process.version,
-      platform: `${process.platform}-${process.arch}`,
-      results,
-    },
-    null,
-    2,
-  )}\n`,
 );
 
 async function measureOnce(operation) {

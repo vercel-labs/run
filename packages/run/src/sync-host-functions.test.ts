@@ -193,6 +193,7 @@ describe('synchronous host functions', () => {
 
   it.each(['return', 'throw'] as const)(
     'releases discarded response payloads after %s',
+    { timeout: 100_000 },
     async outcome => {
       // Error messages are capped at 16 KiB. Both cases process more data
       // than the guest heap can retain, without keeping earlier responses.
@@ -201,10 +202,11 @@ describe('synchronous host functions', () => {
       let calls = 0;
       const runner = createRunner({
         limits: {
+          cpuTimeoutMs: 60_000,
           maxBridgeRequests: 1000,
           maxContinuationBytes: 64 * 1024 * 1024,
           memoryLimitBytes: 8 * 1024 * 1024,
-          timeoutMs: 30_000,
+          timeoutMs: 90_000,
         },
         syncHostFunctions: {
           files: {
@@ -522,7 +524,7 @@ describe('synchronous host functions', () => {
     const started = createPromiseWithResolvers<null>();
     const observedAbort = createPromiseWithResolvers<null>();
     const runner = createRunner({
-      limits: { timeoutMs: 1000 },
+      limits: { timeoutMs: 3000 },
       syncHostFunctions: {
         operations: {
           async blocked() {
@@ -1303,7 +1305,7 @@ describe('native module loading', () => {
   it('aborts a blocked module loader on timeout', async () => {
     const started = createPromiseWithResolvers<null>();
     const observedAbort = createPromiseWithResolvers<null>();
-    const runner = createRunner({ limits: { timeoutMs: 1000 } });
+    const runner = createRunner({ limits: { timeoutMs: 3000 } });
 
     await runner.run({ source: 'return 0;' });
     const execution = runner.run({

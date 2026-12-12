@@ -30,7 +30,6 @@ const createRunMessage = (invocationId: string) => ({
   options: WORKER_OPTIONS,
   source: 'return await tools.echo({ value: 1 });',
   sourceType: 'function-body',
-  syncBridge: undefined,
   syncHostFunctionNamespaces: [],
   type: 'run',
 });
@@ -44,14 +43,14 @@ const requireEntry = <T>(values: readonly T[], index: number): T => {
 };
 
 describe('worker protocol hardening', () => {
-  it('accepts an omitted bridge only when synchronous features are disabled', () => {
+  it('rejects duplicate synchronous namespaces without using shared memory', () => {
     expect(() =>
       assertMainToWorkerMessage(createRunMessage('run-a')),
     ).not.toThrow();
     expect(() =>
       assertMainToWorkerMessage({
         ...createRunMessage('run-b'),
-        syncHostFunctionNamespaces: ['fs'],
+        syncHostFunctionNamespaces: ['fs', 'fs'],
       }),
     ).toThrowError(expect.objectContaining({ code: 'RUN_PROTOCOL_ERROR' }));
   });
@@ -186,6 +185,25 @@ describe('worker protocol hardening', () => {
     };
     const validMessages = [
       { direction: 'main', value: createRunMessage('run-a') },
+      {
+        direction: 'main',
+        value: {
+          invocationId: 'run-a',
+          payload: '[42]',
+          sequence: 1,
+          success: true,
+          type: 'sync-response',
+        },
+      },
+      {
+        direction: 'worker',
+        value: {
+          invocationId: 'run-a',
+          line: 'ok\n',
+          stream: 'stdout',
+          type: 'console',
+        },
+      },
       { direction: 'main', value: { invocationId: 'run-a', type: 'cancel' } },
       {
         direction: 'main',
