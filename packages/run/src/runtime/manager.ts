@@ -41,11 +41,10 @@ import {
   isHostFunctionInterruptSignal,
 } from '../interrupt.js';
 import {
-  canonicalizeJsonValue,
   createInvocationCapability,
-  isInternalProtocolErrorForInvocation,
+  isUserThrownError,
   isValidStrictContinuationContext,
-  markInternalProtocolError,
+  markUserThrownError,
 } from './invocation-sentinel.js';
 import { normalizeOptions } from '../utils/options.js';
 import {
@@ -230,27 +229,27 @@ async function prepareExecution(
   );
   let commitStarted = false;
   try {
-    let ownedState: unknown;
-    try {
-      ownedState = structuredClone(state);
-    } catch {
-      throw new RunProtocolError('Continuation state could not be cloned.');
-    }
     const legacy =
       scopeHash !== originalScope &&
-      isPlainRecord(ownedState) &&
-      ownedState.scopeHash === originalScope;
+      isPlainRecord(state) &&
+      state.scopeHash === originalScope;
     assertContinuationState(
-      ownedState,
+      state,
       input.source,
       legacy ? originalScope : scopeHash,
       options,
     );
     const normalizedResolutions = assertAndNormalizeContinuationResolutions(
-      ownedState,
+      state,
       input,
       options,
     );
+    let ownedState: RunContinuationState;
+    try {
+      ownedState = structuredClone(state);
+    } catch {
+      throw new RunProtocolError('Continuation state could not be cloned.');
+    }
     const execution = prepare(legacy, ownedState);
     if (transaction !== undefined) {
       if (input.abortSignal?.aborted) {
@@ -1285,10 +1284,7 @@ function startWorkerRun({
     if (terminalReached) {
       return;
     }
-    if (
-      error instanceof RunProtocolError &&
-      isInternalProtocolErrorForInvocation(error, capability.token)
-    ) {
+    if (error instanceof RunProtocolError && !isUserThrownError(error)) {
       failTerminal(error);
       return;
     }
@@ -1555,11 +1551,6 @@ function startWorkerRun({
       requestId,
       runnerToken: capability.runnerToken,
     };
-    const ownProtocolError = (message: string): RunProtocolError =>
-      markInternalProtocolError(
-        new RunProtocolError(message),
-        capability.token,
-      );
     try {
       if (kind === SyncBridgeRequestKind.HostFunction) {
         const outcome = await invokeHostFunction({
@@ -1577,7 +1568,7 @@ function startWorkerRun({
           runnerToken: capability.runnerToken,
         });
         if (outcome.status === 'interrupted') {
-          throw ownProtocolError(
+          throw new RunProtocolError(
             'Synchronous host functions cannot interrupt a run.',
           );
         }
@@ -1590,7 +1581,7 @@ function startWorkerRun({
       }
 
       if (moduleLoader === undefined) {
-        throw ownProtocolError(
+        throw new RunProtocolError(
           'Worker requested module loading without a configured module loader.',
         );
       }
@@ -1598,13 +1589,13 @@ function startWorkerRun({
       try {
         args = JSON.parse(payload) as unknown;
       } catch {
-        throw ownProtocolError('Module loader arguments are malformed.');
+        throw new RunProtocolError('Module loader arguments are malformed.');
       }
       if (
         !Array.isArray(args) ||
         args.some(value => typeof value !== 'string')
       ) {
-        throw ownProtocolError('Module loader arguments are malformed.');
+        throw new RunProtocolError('Module loader arguments are malformed.');
       }
       const assertSyncContext = (phase: 'entry' | 'post-await'): void => {
         const store = getActiveHostFunctionContextStore();
@@ -1616,7 +1607,7 @@ function startWorkerRun({
           store.requestId !== syncScope.requestId ||
           store.context !== context
         ) {
-          throw ownProtocolError(
+          throw new RunProtocolError(
             `Module loader context isolation mismatch at ${phase}.`,
           );
         }
@@ -1629,20 +1620,36 @@ function startWorkerRun({
             let value: string;
             if (kind === SyncBridgeRequestKind.ModuleNormalize) {
               if (args.length !== 2) {
-                throw ownProtocolError(
+                throw new RunProtocolError(
                   'Module normalize arguments are malformed.',
                 );
               }
               const { normalize } = moduleLoader;
-              value =
-                normalize === undefined
-                  ? (args[0] as string)
-                  : await normalize(args[0] as string, args[1] as string);
+              try {
+                value =
+                  normalize === undefined
+                    ? (args[0] as string)
+                    : await normalize(args[0] as string, args[1] as string);
+              } catch (userError) {
+                if (!isHostFunctionInterruptSignal(userError)) {
+                  markUserThrownError(userError);
+                }
+                throw userError;
+              }
             } else {
               if (args.length !== 1) {
-                throw ownProtocolError('Module load arguments are malformed.');
+                throw new RunProtocolError(
+                  'Module load arguments are malformed.',
+                );
               }
-              value = await moduleLoader.load(args[0] as string);
+              try {
+                value = await moduleLoader.load(args[0] as string);
+              } catch (userError) {
+                if (!isHostFunctionInterruptSignal(userError)) {
+                  markUserThrownError(userError);
+                }
+                throw userError;
+              }
             }
             if (!context.abortSignal.aborted) {
               assertSyncContext('post-await');
@@ -1685,26 +1692,17 @@ function startWorkerRun({
           owner.capabilityToken === capability.token &&
           owner.invocationId === invocationId
         ) {
-          throw markInternalProtocolError(
-            new RunProtocolError(
-              kind === SyncBridgeRequestKind.HostFunction
-                ? 'Synchronous host functions cannot interrupt a run.'
-                : 'Module loaders cannot interrupt a run.',
-            ),
-            capability.token,
+          throw new RunProtocolError(
+            kind === SyncBridgeRequestKind.HostFunction
+              ? 'Synchronous host functions cannot interrupt a run.'
+              : 'Module loaders cannot interrupt a run.',
           );
         }
-        throw markInternalProtocolError(
-          new RunProtocolError(
-            'Cross-invocation interrupt attribution mismatch.',
-          ),
-          capability.token,
+        throw new RunProtocolError(
+          'Cross-invocation interrupt attribution mismatch.',
         );
       }
-      if (
-        error instanceof RunProtocolError &&
-        isInternalProtocolErrorForInvocation(error, capability.token)
-      ) {
+      if (error instanceof RunProtocolError && !isUserThrownError(error)) {
         throw error;
       }
       return {
@@ -2012,12 +2010,10 @@ function createContinuationScopeHash(
   input: InternalRunInput,
   options: NormalizedRunOptions,
 ): string {
-  const continuationContext = canonicalizeJsonValue(
-    normalizeJsonPayload(
-      input.continuationContext,
-      options.maxContinuationBytes,
-      'Continuation context',
-    ),
+  const continuationContext = normalizeJsonPayload(
+    input.continuationContext,
+    options.maxContinuationBytes,
+    'Continuation context',
   );
   const hostFunctionManifest = [...input.hostFunctionManifest.keys()]
     .toSorted()

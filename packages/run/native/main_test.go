@@ -302,6 +302,8 @@ func TestQueuedResponseBudget(t *testing.T) {
 		wake:          make(chan struct{}, 1),
 		pending:       map[string]deferred{"test:bridge-1": {}, "test:bridge-2": {}, "test:bridge-3": {}},
 		seenResponses: make(map[string]struct{}),
+		issuedBridge:  3,
+		issuedSync:    1,
 		sequence:      1,
 	}
 	// Account at the exact limit without allocating a 64 MiB fixture.
@@ -520,6 +522,15 @@ func TestResponseIsolationFaultInjection(t *testing.T) {
 		if problem == nil || problem.Code != "RUN_PROTOCOL_ERROR" {
 			t.Fatalf("expected RUN_PROTOCOL_ERROR when prewarmed active is already bound, got %v", problem)
 		}
+	})
+
+	t.Run("prematurely queued bridge-response before request issued rejected", func(t *testing.T) {
+		s := start(t, request(`const a = await tools.a(); const b = await tools.b(); return [a, b]`))
+		s.expect("host-function-request", fields{"requestId": "test:bridge-1"})
+		s.expect("bridge-idle", nil)
+		// Send bridge-2 BEFORE guest has ever issued bridge-2.
+		s.send(fields{"type": "bridge-response", "requestId": "test:bridge-2", "success": true, "valueJson": `["forged"]`, "dateNowMs": 1})
+		s.failure("RUN_PROTOCOL_ERROR")
 	})
 
 	t.Run("cross-variant fields in response rejected", func(t *testing.T) {

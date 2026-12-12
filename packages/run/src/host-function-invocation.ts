@@ -10,7 +10,7 @@ import {
   getHostFunctionInterruptOwner,
   isHostFunctionInterruptSignal,
 } from './interrupt.js';
-import { markInternalProtocolError } from './runtime/invocation-sentinel.js';
+import { markUserThrownError } from './runtime/invocation-sentinel.js';
 import type {
   HostFunctionSnapshot,
   InvokableHostFunction,
@@ -157,11 +157,8 @@ const assertActiveContextMatches = (
     store.requestId !== scope.requestId ||
     store.context !== context
   ) {
-    throw markInternalProtocolError(
-      new RunProtocolError(
-        `Host function context isolation mismatch at ${phase}.`,
-      ),
-      scope.capabilityToken,
+    throw new RunProtocolError(
+      `Host function context isolation mismatch at ${phase}.`,
     );
   }
 };
@@ -226,7 +223,15 @@ export const invokeHostFunction = async ({
       async () => {
         throwIfAborted(context.abortSignal);
         assertActiveContextMatches(context, scope, 'entry');
-        const value = await hostFunction(...args);
+        let value: unknown;
+        try {
+          value = await hostFunction(...args);
+        } catch (userError) {
+          if (!isHostFunctionInterruptSignal(userError)) {
+            markUserThrownError(userError);
+          }
+          throw userError;
+        }
         throwIfAborted(context.abortSignal);
         assertActiveContextMatches(context, scope, 'post-await');
         return value;
@@ -250,11 +255,8 @@ export const invokeHostFunction = async ({
         owner.capabilityToken !== scope.capabilityToken ||
         owner.invocationId !== scope.invocationId
       ) {
-        throw markInternalProtocolError(
-          new RunProtocolError(
-            'Cross-invocation interrupt attribution mismatch.',
-          ),
-          scope.capabilityToken,
+        throw new RunProtocolError(
+          'Cross-invocation interrupt attribution mismatch.',
         );
       }
       if (owner.requestId !== scope.requestId) {

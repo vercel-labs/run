@@ -1,25 +1,67 @@
 import { randomBytes } from 'node:crypto';
 
 const invocationCapabilityBrand = Symbol('run.invocation-capability');
-const internalProtocolErrorOwners = new WeakMap<object, symbol>();
+const userThrownErrors = new WeakSet<object>();
 
 export const WIRE_SENTINEL_PATTERN = /^[0-9a-f]{32}$/u;
 
-export const markInternalProtocolError = <T extends object>(
-  error: T,
-  capabilityToken: symbol,
-): T => {
-  internalProtocolErrorOwners.set(error, capabilityToken);
-  return error;
+export const markUserThrownError = (error: unknown): void => {
+  if (typeof error === 'object' && error !== null) {
+    userThrownErrors.add(error);
+  }
 };
 
-export const isInternalProtocolErrorForInvocation = (
-  error: unknown,
-  capabilityToken: symbol,
-): boolean =>
-  typeof error === 'object' &&
-  error !== null &&
-  internalProtocolErrorOwners.get(error) === capabilityToken;
+export const isUserThrownError = (error: unknown): boolean =>
+  typeof error === 'object' && error !== null && userThrownErrors.has(error);
+
+const isPlainContextObject = (value: object): boolean => {
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+};
+
+const inspectSpecialContextObject = (
+  value: object,
+): { hasMeaningfulLeaf: boolean; valid: boolean } | undefined => {
+  if (value instanceof Date) {
+    const valid = Number.isFinite(value.getTime());
+    return { hasMeaningfulLeaf: valid, valid };
+  }
+  if (value instanceof RegExp) {
+    return { hasMeaningfulLeaf: true, valid: true };
+  }
+  if (ArrayBuffer.isView(value)) {
+    const valid = value.byteLength > 0;
+    return { hasMeaningfulLeaf: valid, valid };
+  }
+  if (value instanceof Error) {
+    const valid = value.message.length > 0;
+    return { hasMeaningfulLeaf: valid, valid };
+  }
+  return undefined;
+};
+
+const inspectCollection = (
+  items: Iterable<unknown>,
+  seen: Set<unknown>,
+  inspect: (
+    item: unknown,
+    visited: Set<unknown>,
+  ) => { hasMeaningfulLeaf: boolean; valid: boolean },
+): { hasMeaningfulLeaf: boolean; valid: boolean } => {
+  let count = 0;
+  let hasMeaningfulLeaf = false;
+  for (const item of items) {
+    count += 1;
+    const child = inspect(item, seen);
+    if (!child.valid) {
+      return { hasMeaningfulLeaf: false, valid: false };
+    }
+    hasMeaningfulLeaf = hasMeaningfulLeaf || child.hasMeaningfulLeaf;
+  }
+  return count > 0 && hasMeaningfulLeaf
+    ? { hasMeaningfulLeaf: true, valid: true }
+    : { hasMeaningfulLeaf: false, valid: false };
+};
 
 const inspectStrictContinuationContext = (
   value: unknown,
@@ -35,48 +77,41 @@ const inspectStrictContinuationContext = (
     return { hasMeaningfulLeaf: value.length > 0, valid: true };
   }
   if (typeof value === 'number') {
-    return {
-      hasMeaningfulLeaf: Number.isFinite(value),
-      valid: Number.isFinite(value),
-    };
+    const finite = Number.isFinite(value);
+    return { hasMeaningfulLeaf: finite, valid: finite };
   }
-  if (typeof value === 'boolean') {
+  if (typeof value === 'boolean' || typeof value === 'bigint') {
     return { hasMeaningfulLeaf: true, valid: true };
   }
   if (typeof value !== 'object') {
     return { hasMeaningfulLeaf: false, valid: false };
   }
+  const special = inspectSpecialContextObject(value);
+  if (special !== undefined) {
+    return special;
+  }
   if (seen.has(value)) {
-    return { hasMeaningfulLeaf: false, valid: false };
+    return { hasMeaningfulLeaf: false, valid: true };
   }
   seen.add(value);
-  if (Array.isArray(value)) {
-    if (value.length === 0) {
-      return { hasMeaningfulLeaf: false, valid: false };
-    }
-    let hasMeaningfulLeaf = false;
-    for (const item of value) {
-      const child = inspectStrictContinuationContext(item, seen);
-      if (!child.valid) {
-        return { hasMeaningfulLeaf: false, valid: false };
-      }
-      hasMeaningfulLeaf = hasMeaningfulLeaf || child.hasMeaningfulLeaf;
-    }
-    return { hasMeaningfulLeaf, valid: hasMeaningfulLeaf };
+  if (Array.isArray(value) || value instanceof Set) {
+    return inspectCollection(value, seen, inspectStrictContinuationContext);
   }
-  const entries = Object.entries(value);
-  if (entries.length === 0) {
+  if (value instanceof Map) {
+    return inspectCollection(
+      [...value.entries()].flatMap(([k, v]) => [k, v]),
+      seen,
+      inspectStrictContinuationContext,
+    );
+  }
+  if (!isPlainContextObject(value)) {
     return { hasMeaningfulLeaf: false, valid: false };
   }
-  let hasMeaningfulLeaf = false;
-  for (const [, entryValue] of entries) {
-    const child = inspectStrictContinuationContext(entryValue, seen);
-    if (!child.valid) {
-      return { hasMeaningfulLeaf: false, valid: false };
-    }
-    hasMeaningfulLeaf = hasMeaningfulLeaf || child.hasMeaningfulLeaf;
-  }
-  return { hasMeaningfulLeaf, valid: hasMeaningfulLeaf };
+  return inspectCollection(
+    Object.values(value),
+    seen,
+    inspectStrictContinuationContext,
+  );
 };
 
 export const isValidStrictContinuationContext = (value: unknown): boolean => {
@@ -85,24 +120,6 @@ export const isValidStrictContinuationContext = (value: unknown): boolean => {
   }
   const result = inspectStrictContinuationContext(value, new Set());
   return result.valid && result.hasMeaningfulLeaf;
-};
-
-export const canonicalizeJsonValue = (value: unknown): unknown => {
-  if (value === null || typeof value !== 'object') {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map(item => canonicalizeJsonValue(item));
-  }
-  const sortedEntries = Object.entries(value)
-    .toSorted(([a], [b]) => {
-      if (a < b) {
-        return -1;
-      }
-      return a > b ? 1 : 0;
-    })
-    .map(([key, entryValue]) => [key, canonicalizeJsonValue(entryValue)]);
-  return Object.assign(Object.create(null), Object.fromEntries(sortedEntries));
 };
 
 export type InvokableHostFunction = (

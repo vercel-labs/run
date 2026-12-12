@@ -4,7 +4,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RunProtocolError } from '../errors.js';
 import { getHostFunctionContext } from '../host-function-context.js';
 import { createRunner, run } from '../run.js';
-import type { HostFunctions, SyncHostFunctions } from '../types.js';
+import type {
+  HostFunctions,
+  RunContinuationState,
+  SyncHostFunctions,
+} from '../types.js';
 import { createPromiseWithResolvers } from '../utils/promise-with-resolvers.js';
 import { setRuntimeWorkerFactoryForTest } from './manager.js';
 import { setMaxWorkers } from './max-workers.js';
@@ -734,6 +738,9 @@ describe('cross-invocation isolation fault injection', () => {
       '',
       {},
       [],
+      new Map(),
+      new Set(),
+      new Date(Number.NaN),
       { tenantId: undefined },
       { tenantId: null },
       { nested: { tenantId: undefined } },
@@ -749,9 +756,44 @@ describe('cross-invocation isolation fault injection', () => {
       ).rejects.toThrow(/requireContinuationContext/u);
     }
 
-    // 2. Tenant A creates a continuation bound to tenant-a with multi-key context.
+    // 2. Serializable non-plain contexts (Map, Set, Date) preserve distinct scope
+    //    hashes and are accepted by requireContinuationContext: true.
+    const mapInterrupted = await runner.run({
+      continuationContext: new Map([['tenantId', 'tenant-a']]),
+      hostFunctions,
+      source,
+    });
+    expect(mapInterrupted.status).toBe('interrupted');
+    if (mapInterrupted.status !== 'interrupted') {
+      throw new Error('Expected Map continuation interruption');
+    }
+    const mapInterruptionId = mapInterrupted.interruptions[0]?.id ?? '';
+    await expect(
+      runner.run({
+        continuation: mapInterrupted.continuation,
+        continuationContext: new Map([['tenantId', 'tenant-b']]),
+        hostFunctions,
+        resolutions: [{ interruptionId: mapInterruptionId, value: 'stolen' }],
+        source,
+      }),
+    ).rejects.toMatchObject({ code: 'RUN_PROTOCOL_ERROR' });
+    await expect(
+      runner.run({
+        continuation: mapInterrupted.continuation,
+        continuationContext: new Map([['tenantId', 'tenant-a']]),
+        hostFunctions,
+        resolutions: [{ interruptionId: mapInterruptionId, value: 'map-ok' }],
+        source,
+      }),
+    ).resolves.toEqual({ status: 'completed', value: 'map-ok' });
+
+    // 3. Tenant A creates a continuation bound to tenant-a with a Date field.
     const interrupted = await runner.run({
-      continuationContext: { region: 'us-east', tenantId: 'tenant-a' },
+      continuationContext: {
+        issuedAt: new Date('2026-01-01T00:00:00.000Z'),
+        region: 'us-east',
+        tenantId: 'tenant-a',
+      },
       hostFunctions,
       source,
     });
@@ -761,20 +803,7 @@ describe('cross-invocation isolation fault injection', () => {
     }
     const interruptionId = interrupted.interruptions[0]?.id ?? '';
 
-    // 2b. Reordered object keys in continuationContext resume cleanly (canonicalized hash).
-    const canonicalResumed = await runner.run({
-      continuation: interrupted.continuation,
-      continuationContext: { region: 'us-east', tenantId: 'tenant-a' },
-      hostFunctions,
-      resolutions: [{ interruptionId, value: 'ok-canonical' }],
-      source,
-    });
-    expect(canonicalResumed).toEqual({
-      status: 'completed',
-      value: 'ok-canonical',
-    });
-
-    // 3. Replaying Tenant A's continuation without continuationContext fails.
+    // 4. Replaying Tenant A's continuation without continuationContext fails.
     await expect(
       runner.run({
         continuation: interrupted.continuation,
@@ -784,27 +813,95 @@ describe('cross-invocation isolation fault injection', () => {
       }),
     ).rejects.toThrow(/requireContinuationContext/u);
 
-    // 4. Replaying Tenant A's continuation under Tenant B's context fails closed!
+    // 5. Replaying Tenant A's continuation under Tenant B's context fails closed!
     await expect(
       runner.run({
         continuation: interrupted.continuation,
-        continuationContext: { region: 'us-east', tenantId: 'tenant-b' },
+        continuationContext: {
+          issuedAt: new Date('2026-01-01T00:00:00.000Z'),
+          region: 'us-east',
+          tenantId: 'tenant-b',
+        },
         hostFunctions,
         resolutions: [{ interruptionId, value: 'stolen' }],
         source,
       }),
     ).rejects.toMatchObject({ code: 'RUN_PROTOCOL_ERROR' });
 
-    // 5. Replaying under Tenant A's matching context succeeds.
+    // 6. Replaying under Tenant A's matching context succeeds.
     await expect(
       runner.run({
         continuation: interrupted.continuation,
-        continuationContext: { region: 'us-east', tenantId: 'tenant-a' },
+        continuationContext: {
+          issuedAt: new Date('2026-01-01T00:00:00.000Z'),
+          region: 'us-east',
+          tenantId: 'tenant-a',
+        },
         hostFunctions,
         resolutions: [{ interruptionId, value: 'approved-for-a' }],
         source,
       }),
     ).resolves.toEqual({ status: 'completed', value: 'approved-for-a' });
+  });
+
+  it('fails closed on continuation replay divergence even when guest wraps host call in try/catch', async () => {
+    const source = `
+      try {
+        await tools.a();
+      } catch {
+        return 'swallowed';
+      }
+      return await tools.pause();
+    `;
+    const hostFunctions: HostFunctions = {
+      tools: {
+        a: () => 'a-value',
+        b: () => 'b-value',
+        pause: () => {
+          const ctx = getHostFunctionContext();
+          if (ctx.resume === undefined) {
+            return ctx.interrupt({ op: 'pause' });
+          }
+          return ctx.resume.resolution;
+        },
+      },
+    };
+    // Capture a legitimate continuation from a runner, then mutate ledger[0].bindingName
+    // via a custom codec so replay diverges when guest calls tools.a().
+    let capturedState: RunContinuationState | undefined;
+    const runner = createRunner({
+      continuationCodec: {
+        decode: () => {
+          if (capturedState === undefined) {
+            throw new Error('Missing captured continuation state');
+          }
+          const cloned = structuredClone(capturedState);
+          const [first] = cloned.ledger;
+          if (first !== undefined) {
+            first.bindingName = 'tools.b';
+          }
+          return cloned;
+        },
+        encode: state => {
+          capturedState = structuredClone(state);
+          return 'tok';
+        },
+      },
+    });
+    const interrupted = await runner.run({ hostFunctions, source });
+    expect(interrupted.status).toBe('interrupted');
+    if (interrupted.status !== 'interrupted') {
+      throw new Error('Expected interruption');
+    }
+    const interruptionId = interrupted.interruptions[0]?.id ?? '';
+    await expect(
+      runner.run({
+        continuation: interrupted.continuation,
+        hostFunctions,
+        resolutions: [{ interruptionId, value: 'ok' }],
+        source,
+      }),
+    ).rejects.toMatchObject({ code: 'RUN_PROTOCOL_ERROR' });
   });
 
   it('rejects native RUN_PROTOCOL_ERROR result frame even while an interruption is pending', async () => {

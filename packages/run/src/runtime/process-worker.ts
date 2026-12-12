@@ -1632,31 +1632,33 @@ export function createRuntimeWorker(): RuntimeWorker {
     });
     proc.stdout.on('data', (chunk: Buffer) => {
       try {
-        let deliveredNow = false;
-        for (const message of reader.read(chunk)) {
-          if (stopping) {
-            return;
-          }
-          // Deliver the first frame immediately when idle; yield a turn between
-          // coalesced frames so async host-call handlers observe each message
-          // before subsequent frames (matching MessagePort semantics).
-          if (!deliveredNow && !drainingFrames && pendingQueuedCount() === 0) {
-            deliveredNow = true;
-            deliverFrame(message);
-          } else {
-            queuedFrames.push(message);
-            if (
-              !stdoutPaused &&
-              pendingQueuedCount() >= FRAME_QUEUE_HIGH_WATER
-            ) {
-              stdoutPaused = true;
-              proc.stdout?.pause();
-            }
-            if (!drainingFrames) {
-              drainingFrames = true;
-              setImmediate(drainFrameQueue);
-            }
-          }
+        const frames = [...reader.read(chunk)];
+        if (frames.length === 0 || stopping) {
+          return;
+        }
+        const deliverFirstNow = !drainingFrames && pendingQueuedCount() === 0;
+        const startIndex = deliverFirstNow ? 1 : 0;
+        // Enqueue any trailing frames BEFORE delivering frames[0] so that if
+        // frames[0] is 'ready', deliverFrame sees pendingQueuedCount() > 0 and
+        // fails closed instead of letting synchronous termination drop them.
+        for (let i = startIndex; i < frames.length; i += 1) {
+          queuedFrames.push(frames[i]);
+        }
+        if (deliverFirstNow) {
+          deliverFrame(frames[0]);
+        }
+        if (stopping) {
+          queuedFrames.length = 0;
+          queueHead = 0;
+          return;
+        }
+        if (!stdoutPaused && pendingQueuedCount() >= FRAME_QUEUE_HIGH_WATER) {
+          stdoutPaused = true;
+          proc.stdout?.pause();
+        }
+        if (pendingQueuedCount() > 0 && !drainingFrames) {
+          drainingFrames = true;
+          setImmediate(drainFrameQueue);
         }
       } catch {
         fail();

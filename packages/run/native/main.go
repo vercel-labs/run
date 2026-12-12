@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -71,7 +72,7 @@ func isWireSentinel(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
@@ -522,6 +523,8 @@ type worker struct {
 	syncReply     *response
 	seenResponses map[string]struct{}
 	lastSyncSeq   int
+	issuedSync    int
+	issuedBridge  int
 
 	pending map[string]deferred
 
@@ -607,17 +610,40 @@ func (w *worker) check() {
 	}
 }
 
+func parsePositiveDecimal(s string) (int, bool) {
+	if len(s) == 0 || s[0] == '0' {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		if n > (math.MaxInt-int(c-'0'))/10 {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, n > 0
+}
+
 func (w *worker) enqueue(m response) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if m.Type == "sync-response" {
-		if w.syncReply != nil || m.Sequence != w.lastSyncSeq+1 {
+		if w.syncReply != nil || m.Sequence != w.lastSyncSeq+1 || m.Sequence > w.issuedSync {
 			return errProtocol
 		}
 		w.lastSyncSeq = m.Sequence
 		w.syncReply = &m
 	} else {
-		if !strings.HasPrefix(m.RequestID, w.InvocationID+":bridge-") {
+		prefix := w.InvocationID + ":bridge-"
+		if !strings.HasPrefix(m.RequestID, prefix) {
+			return errProtocol
+		}
+		bridgeNum, ok := parsePositiveDecimal(m.RequestID[len(prefix):])
+		if !ok || bridgeNum > w.issuedBridge {
 			return errProtocol
 		}
 		if w.seenResponses == nil {
