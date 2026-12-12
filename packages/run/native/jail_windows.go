@@ -35,14 +35,13 @@ const (
 	jobObjectLimitKillOnJobClose      = 0x00002000
 	jobObjectUILimitAll               = 0x000000FF
 
+	tokenAssignPrimary  = 0x0001
 	tokenDuplicate      = 0x0002
 	tokenQuery          = 0x0008
-	tokenAssignPrimary  = 0x0001
 	tokenAdjustDefault  = 0x0080
 	tokenIntegrityLevel = 25
 	seGroupIntegrity    = 0x00000020
 	disableMaxPrivilege = 0x00000001
-	luaToken            = 0x00000004
 
 	procThreadAttributeHandleList       = 0x00020002
 	procThreadAttributeMitigationPolicy = 0x00020007
@@ -134,94 +133,7 @@ func buildWindowsCommandLine(exe string, args []string) string {
 	return strings.Join(parts, " ")
 }
 
-type windowsJailOptions struct {
-	closeLauncherStdio bool
-	isInterpret        bool
-	isPrecompile       bool
-	useJob             bool
-	useUILimit         bool
-	useWin32kAtCreate  bool
-	useRestrictedToken bool
-	useLuaToken        bool
-	integritySID       string
-	includeSystemRoot  bool
-}
-
-func createRestrictedWorkerToken(useLua bool, integritySID string) (syscall.Token, error) {
-	currProc, err := syscall.GetCurrentProcess()
-	if err != nil {
-		return 0, err
-	}
-	var selfToken syscall.Token
-	if err := syscall.OpenProcessToken(
-		currProc,
-		tokenDuplicate|tokenAssignPrimary|tokenQuery|tokenAdjustDefault,
-		&selfToken,
-	); err != nil {
-		return 0, fmt.Errorf("OpenProcessToken: %w", err)
-	}
-	defer selfToken.Close()
-
-	flags := uintptr(disableMaxPrivilege)
-	if useLua {
-		flags |= luaToken
-	}
-	var restricted syscall.Token
-	r1, _, callErr := procCreateRestrictedToken.Call(
-		uintptr(selfToken),
-		flags,
-		0, 0,
-		0, 0,
-		0, 0,
-		uintptr(unsafe.Pointer(&restricted)),
-	)
-	if r1 == 0 {
-		return 0, fmt.Errorf("CreateRestrictedToken: %w", callErr)
-	}
-	ok := false
-	defer func() {
-		if !ok {
-			_ = restricted.Close()
-		}
-	}()
-
-	if integritySID != "" {
-		sidStr, err := syscall.UTF16PtrFromString(integritySID)
-		if err != nil {
-			return 0, err
-		}
-		var sid uintptr
-		r1, _, callErr = procConvertStringSidToSidW.Call(
-			uintptr(unsafe.Pointer(sidStr)),
-			uintptr(unsafe.Pointer(&sid)),
-		)
-		if r1 == 0 {
-			return 0, fmt.Errorf("ConvertStringSidToSidW(%s): %w", integritySID, callErr)
-		}
-		defer syscall.LocalFree(syscall.Handle(sid))
-
-		sidLen, _, _ := procGetLengthSid.Call(sid)
-		tml := tokenMandatoryLabel{
-			Label: sidAndAttributes{
-				Sid:        sid,
-				Attributes: seGroupIntegrity,
-			},
-		}
-		r1, _, callErr = procSetTokenInformation.Call(
-			uintptr(restricted),
-			tokenIntegrityLevel,
-			uintptr(unsafe.Pointer(&tml)),
-			unsafe.Sizeof(tml)+sidLen,
-		)
-		if r1 == 0 {
-			return 0, fmt.Errorf("SetTokenInformation(%s): %w", integritySID, callErr)
-		}
-	}
-	ok = true
-	return restricted, nil
-}
-
-func createContainmentJob(useUILimit bool) (syscall.Handle, error) {
+func createContainmentJob() (syscall.Handle, error) {
 	r1, _, err := procCreateJobObjectW.Call(0, 0)
 	if r1 == 0 {
 		return 0, fmt.Errorf("CreateJobObjectW: %w", err)
@@ -247,59 +159,108 @@ func createContainmentJob(useUILimit bool) (syscall.Handle, error) {
 		return 0, fmt.Errorf("SetInformationJobObject(ExtendedLimit): %w", err)
 	}
 
-	if useUILimit {
-		uiLimits := uint32(jobObjectUILimitAll)
-		r1, _, err = procSetInformationJobObject.Call(
-			uintptr(job),
-			jobObjectBasicUIRestrictions,
-			uintptr(unsafe.Pointer(&uiLimits)),
-			unsafe.Sizeof(uiLimits),
-		)
-		if r1 == 0 {
-			return 0, fmt.Errorf("SetInformationJobObject(UIRestrictions): %w", err)
-		}
+	uiLimits := uint32(jobObjectUILimitAll)
+	r1, _, err = procSetInformationJobObject.Call(
+		uintptr(job),
+		jobObjectBasicUIRestrictions,
+		uintptr(unsafe.Pointer(&uiLimits)),
+		unsafe.Sizeof(uiLimits),
+	)
+	if r1 == 0 {
+		return 0, fmt.Errorf("SetInformationJobObject(UIRestrictions): %w", err)
 	}
 	ok = true
 	return job, nil
 }
 
-var procCreateProcessW = kernel32DLL.NewProc("CreateProcessW")
-
-func buildEnvBlock(includeSystemRoot bool) []uint16 {
-	if !includeSystemRoot {
-		return []uint16{0, 0}
-	}
-	sr := os.Getenv("SystemRoot")
-	if sr == "" {
-		return []uint16{0, 0}
-	}
-	u, err := syscall.UTF16FromString("SystemRoot=" + sr)
+func createRestrictedWorkerToken(lowIL bool) (syscall.Token, error) {
+	currProc, err := syscall.GetCurrentProcess()
 	if err != nil {
-		return []uint16{0, 0}
+		return 0, err
 	}
-	return append(u, 0)
+	var selfToken syscall.Token
+	if err := syscall.OpenProcessToken(
+		currProc,
+		tokenDuplicate|tokenAssignPrimary|tokenQuery|tokenAdjustDefault,
+		&selfToken,
+	); err != nil {
+		return 0, fmt.Errorf("OpenProcessToken: %w", err)
+	}
+	defer selfToken.Close()
+
+	// Strip all privileges via DISABLE_MAX_PRIVILEGE. Avoid LUA_TOKEN so
+	// non-interactive service WindowStations (whose DACLs check the caller's
+	// group SID) do not fail kernel32 initialization with STATUS_DLL_INIT_FAILED;
+	// Low Integrity Level below blocks writes to Medium+ objects before DACLs.
+	var restricted syscall.Token
+	r1, _, callErr := procCreateRestrictedToken.Call(
+		uintptr(selfToken),
+		disableMaxPrivilege,
+		0, 0,
+		0, 0,
+		0, 0,
+		uintptr(unsafe.Pointer(&restricted)),
+	)
+	if r1 == 0 {
+		return 0, fmt.Errorf("CreateRestrictedToken: %w", callErr)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = restricted.Close()
+		}
+	}()
+
+	if lowIL {
+		// Low Integrity Level (S-1-16-4096) enforces NO_WRITE_UP against all
+		// Medium+ files, registry keys, and processes.
+		sidStr, err := syscall.UTF16PtrFromString("S-1-16-4096")
+		if err != nil {
+			return 0, err
+		}
+		var sid uintptr
+		r1, _, callErr = procConvertStringSidToSidW.Call(
+			uintptr(unsafe.Pointer(sidStr)),
+			uintptr(unsafe.Pointer(&sid)),
+		)
+		if r1 == 0 {
+			return 0, fmt.Errorf("ConvertStringSidToSidW(LowIL): %w", callErr)
+		}
+		defer syscall.LocalFree(syscall.Handle(sid))
+
+		sidLen, _, _ := procGetLengthSid.Call(sid)
+		tml := tokenMandatoryLabel{
+			Label: sidAndAttributes{
+				Sid:        sid,
+				Attributes: seGroupIntegrity,
+			},
+		}
+		r1, _, callErr = procSetTokenInformation.Call(
+			uintptr(restricted),
+			tokenIntegrityLevel,
+			uintptr(unsafe.Pointer(&tml)),
+			unsafe.Sizeof(tml)+sidLen,
+		)
+		if r1 == 0 {
+			return 0, fmt.Errorf("SetTokenInformation(LowIL): %w", callErr)
+		}
+	}
+	ok = true
+	return restricted, nil
 }
 
-func spawnJailedWindowsChildWithOptions(exe string, childArgs []string, opts windowsJailOptions) (int, error) {
-	var job syscall.Handle
-	if opts.useJob {
-		var err error
-		job, err = createContainmentJob(opts.useUILimit)
-		if err != nil {
-			return 1, err
-		}
-		defer syscall.CloseHandle(job)
+func spawnJailedWindowsChild(exe string, childArgs []string, isPrecompile, isInterpret, closeLauncherStdio bool) (int, error) {
+	job, err := createContainmentJob()
+	if err != nil {
+		return 1, err
 	}
+	defer syscall.CloseHandle(job)
 
-	var token syscall.Token
-	if opts.useRestrictedToken {
-		var err error
-		token, err = createRestrictedWorkerToken(opts.useLuaToken, opts.integritySID)
-		if err != nil {
-			return 1, err
-		}
-		defer token.Close()
+	token, err := createRestrictedWorkerToken(!isPrecompile)
+	if err != nil {
+		return 1, err
 	}
+	defer token.Close()
 
 	stdIn, _ := syscall.GetStdHandle(syscall.STD_INPUT_HANDLE)
 	stdOut, _ := syscall.GetStdHandle(syscall.STD_OUTPUT_HANDLE)
@@ -343,13 +304,11 @@ func spawnJailedWindowsChildWithOptions(exe string, childArgs []string, opts win
 	}
 	defer procDeleteProcThreadAttr.Call(uintptr(unsafe.Pointer(&attrBuf[0])))
 
-	mitigation := mitigationExtPointDisableAlwaysOn |
+	mitigation := mitigationWin32kDisableAlwaysOn |
+		mitigationExtPointDisableAlwaysOn |
 		mitigationImageLoadNoRemoteOn |
 		mitigationImageLoadNoLowLabelOn
-	if opts.useWin32kAtCreate {
-		mitigation |= mitigationWin32kDisableAlwaysOn
-	}
-	if opts.isInterpret {
+	if isInterpret {
 		mitigation |= mitigationProhibitDynamicCodeOn
 	}
 	r1, _, callErr = procUpdateProcThreadAttr.Call(
@@ -400,7 +359,7 @@ func spawnJailedWindowsChildWithOptions(exe string, childArgs []string, opts win
 	if err != nil {
 		return 1, err
 	}
-	envBlock := buildEnvBlock(opts.includeSystemRoot)
+	emptyEnv := [2]uint16{0, 0}
 
 	var pi syscall.ProcessInformation
 	inheritFlag := uintptr(0)
@@ -408,53 +367,36 @@ func spawnJailedWindowsChildWithOptions(exe string, childArgs []string, opts win
 		inheritFlag = 1
 	}
 	flags := uintptr(createSuspended | extendedStartupInfoPresent | createUnicodeEnvironment | createNoWindow)
-	if opts.useRestrictedToken {
-		r1, _, callErr = procCreateProcessAsUserW.Call(
-			uintptr(token),
-			uintptr(unsafe.Pointer(exeUTF16)),
-			uintptr(unsafe.Pointer(cmdUTF16)),
-			0,
-			0,
-			inheritFlag,
-			flags,
-			uintptr(unsafe.Pointer(&envBlock[0])),
-			uintptr(unsafe.Pointer(cwdUTF16)),
-			uintptr(unsafe.Pointer(&siEx.StartupInfo)),
-			uintptr(unsafe.Pointer(&pi)),
-		)
-	} else {
-		r1, _, callErr = procCreateProcessW.Call(
-			uintptr(unsafe.Pointer(exeUTF16)),
-			uintptr(unsafe.Pointer(cmdUTF16)),
-			0,
-			0,
-			inheritFlag,
-			flags,
-			uintptr(unsafe.Pointer(&envBlock[0])),
-			uintptr(unsafe.Pointer(cwdUTF16)),
-			uintptr(unsafe.Pointer(&siEx.StartupInfo)),
-			uintptr(unsafe.Pointer(&pi)),
-		)
-	}
+	r1, _, callErr = procCreateProcessAsUserW.Call(
+		uintptr(token),
+		uintptr(unsafe.Pointer(exeUTF16)),
+		uintptr(unsafe.Pointer(cmdUTF16)),
+		0,
+		0,
+		inheritFlag,
+		flags,
+		uintptr(unsafe.Pointer(&emptyEnv[0])),
+		uintptr(unsafe.Pointer(cwdUTF16)),
+		uintptr(unsafe.Pointer(&siEx.StartupInfo)),
+		uintptr(unsafe.Pointer(&pi)),
+	)
 	runtime.KeepAlive(mitigation)
 	runtime.KeepAlive(inheritHandles)
 	runtime.KeepAlive(attrBuf)
-	runtime.KeepAlive(envBlock)
+	runtime.KeepAlive(emptyEnv)
 	if r1 == 0 {
-		return 1, fmt.Errorf("CreateProcess: %w", callErr)
+		return 1, fmt.Errorf("CreateProcessAsUserW: %w", callErr)
 	}
 	defer syscall.CloseHandle(pi.Process)
 	defer syscall.CloseHandle(pi.Thread)
 
-	if opts.useJob {
-		r1, _, callErr = procAssignProcessToJobObject.Call(uintptr(job), uintptr(pi.Process))
-		if r1 == 0 {
-			_ = syscall.TerminateProcess(pi.Process, 1)
-			return 1, fmt.Errorf("AssignProcessToJobObject: %w", callErr)
-		}
+	r1, _, callErr = procAssignProcessToJobObject.Call(uintptr(job), uintptr(pi.Process))
+	if r1 == 0 {
+		_ = syscall.TerminateProcess(pi.Process, 1)
+		return 1, fmt.Errorf("AssignProcessToJobObject: %w", callErr)
 	}
 
-	if opts.closeLauncherStdio {
+	if closeLauncherStdio {
 		if stdIn != 0 && stdIn != syscall.InvalidHandle {
 			_ = syscall.CloseHandle(stdIn)
 		}
@@ -477,29 +419,6 @@ func spawnJailedWindowsChildWithOptions(exe string, childArgs []string, opts win
 		return 1, fmt.Errorf("GetExitCodeProcess: %w", err)
 	}
 	return int(exitCode), nil
-}
-
-func defaultWindowsJailOptions(isPrecompile, isInterpret, closeLauncherStdio bool) windowsJailOptions {
-	il := "S-1-16-4096"
-	if isPrecompile {
-		il = ""
-	}
-	return windowsJailOptions{
-		closeLauncherStdio: closeLauncherStdio,
-		isInterpret:        isInterpret,
-		isPrecompile:       isPrecompile,
-		useJob:             true,
-		useUILimit:         true,
-		useWin32kAtCreate:  true,
-		useRestrictedToken: true,
-		useLuaToken:        true,
-		integritySID:       il,
-		includeSystemRoot:  false,
-	}
-}
-
-func spawnJailedWindowsChild(exe string, childArgs []string, isPrecompile, isInterpret, closeLauncherStdio bool) (int, error) {
-	return spawnJailedWindowsChildWithOptions(exe, childArgs, defaultWindowsJailOptions(isPrecompile, isInterpret, closeLauncherStdio))
 }
 
 func runWindowsJail(childArgs []string) int {
