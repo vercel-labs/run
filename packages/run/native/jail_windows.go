@@ -174,7 +174,7 @@ func createContainmentJob() (syscall.Handle, error) {
 	return job, nil
 }
 
-func createRestrictedWorkerToken(untrustedIL bool) (syscall.Token, error) {
+func createRestrictedWorkerToken(lowIL bool) (syscall.Token, error) {
 	currProc, err := syscall.GetCurrentProcess()
 	if err != nil {
 		return 0, err
@@ -208,8 +208,11 @@ func createRestrictedWorkerToken(untrustedIL bool) (syscall.Token, error) {
 		}
 	}()
 
-	if untrustedIL {
-		sidStr, err := syscall.UTF16PtrFromString("S-1-16-0")
+	if lowIL {
+		// Low Integrity Level (S-1-16-4096) enforces NO_WRITE_UP against all
+		// Medium+ files, registry keys, and processes while allowing kernel32
+		// BaseDllInitialize to connect to the session CSRSS port.
+		sidStr, err := syscall.UTF16PtrFromString("S-1-16-4096")
 		if err != nil {
 			return 0, err
 		}
@@ -219,7 +222,7 @@ func createRestrictedWorkerToken(untrustedIL bool) (syscall.Token, error) {
 			uintptr(unsafe.Pointer(&sid)),
 		)
 		if r1 == 0 {
-			return 0, fmt.Errorf("ConvertStringSidToSidW(Untrusted): %w", callErr)
+			return 0, fmt.Errorf("ConvertStringSidToSidW(LowIL): %w", callErr)
 		}
 		defer syscall.LocalFree(syscall.Handle(sid))
 
@@ -237,7 +240,7 @@ func createRestrictedWorkerToken(untrustedIL bool) (syscall.Token, error) {
 			unsafe.Sizeof(tml)+sidLen,
 		)
 		if r1 == 0 {
-			return 0, fmt.Errorf("SetTokenInformation(UntrustedIL): %w", callErr)
+			return 0, fmt.Errorf("SetTokenInformation(LowIL): %w", callErr)
 		}
 	}
 	ok = true

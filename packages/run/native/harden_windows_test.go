@@ -68,9 +68,9 @@ func TestWindowsJailContainmentChild(t *testing.T) {
 	if err := exec.Command("cmd.exe", "/c", "echo", "escaped").Run(); err == nil {
 		t.Fatal("expected child process spawn to fail inside Windows Job Object")
 	}
-	// 3. Untrusted IL (S-1-16-0) must prevent writing to a Medium-IL temp dir.
+	// 3. Low IL (S-1-16-4096) must prevent writing to a Medium-IL temp dir.
 	if err := os.WriteFile(*windowsJailWriteTarget, []byte("escaped"), 0o600); err == nil {
-		t.Fatalf("expected write to %q to fail under Untrusted IL", *windowsJailWriteTarget)
+		t.Fatalf("expected write to %q to fail under Low IL", *windowsJailWriteTarget)
 	}
 	// 4. ACG must block RWX allocation while allowing RW allocation.
 	rw, _, err := procVirtualAlloc.Call(0, 4096, memCommit|memReserve, pageReadWrite)
@@ -127,6 +127,6 @@ func TestWindowsJailContainment(t *testing.T) {
 		t.Fatalf("spawnJailedWindowsChild failed: %v", err)
 	}
 	if code != 0 {
-		t.Fatalf("jailed Windows child failed with exit code %d", code)
+		t.Fatalf("jailed Windows child failed with exit code %d (0x%08x)", code, uint32(code))
 	}
 }
