@@ -111,7 +111,7 @@ func (w *worker) hostCall(p, n, _, argc, argv uint32) uint32 {
 		return uint32(w.handle("qjs_get_undefined"))
 	}
 	w.admit()
-	if !(callback == asyncName && argc == 2 || callback == syncName && argc == 3) {
+	if (callback != asyncName || argc != 2) && (callback != syncName || argc != 3) {
 		return w.throw("Invalid host callback")
 	}
 	name, ok := w.textBounded(w.ptr(argv), 1024)
