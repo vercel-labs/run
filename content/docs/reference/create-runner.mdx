@@ -221,6 +221,13 @@ import { createRunner } from 'run';
         </>
       ),
     },
+    requireContinuationContext: {
+      type: 'boolean',
+      typeDescription: 'boolean',
+      required: false,
+      description:
+        'Require a non-empty continuationContext on every call. Defaults to false. A codec that requires context, including single-use signed tokens, always enforces it.',
+    },
     continuationAudience: {
       type: 'string',
       typeDescription: 'string',

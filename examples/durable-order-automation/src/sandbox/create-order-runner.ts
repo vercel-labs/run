@@ -11,6 +11,7 @@ export const createOrderRunner = () => {
 
   return createRunner({
     continuationAudience: CONTINUATION_AUDIENCE,
+    requireContinuationContext: true,
     continuationCodec: createSignedContinuationCodec({
       secret: continuationSecret,
       maxAgeMs: CONTINUATION_MAX_AGE_MS,

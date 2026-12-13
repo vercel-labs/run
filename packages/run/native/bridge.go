@@ -50,20 +50,11 @@ func (w *worker) syncRequest(kind int, name, payload string) response {
 	return m
 }
 
-func (w *worker) assertActive() {
-	if w.activeRef == nil || *w.activeRef != w {
-		w.fatal = protocol()
-		panic(w.fatal)
-	}
-}
-
 func (w *worker) normalize(base, name uint32) uint32 {
-	w.assertActive()
 	return w.moduleRequest(moduleNormalize, 0, w.cstring(name), w.cstring(base))
 }
 
 func (w *worker) load(name, outLen uint32) uint32 {
-	w.assertActive()
 	return w.moduleRequest(moduleLoad, outLen, w.cstring(name))
 }
 
@@ -129,7 +120,6 @@ func (w *worker) resetTime(ms *int64) {
 // The C trampoline owns the arguments. It takes ownership of the returned
 // handle too, so return a fresh promise or a fresh undefined reference.
 func (w *worker) hostCall(p, n, _, argc, argv uint32) uint32 {
-	w.assertActive()
 	callback := string(w.read(p, n))
 	if strings.HasPrefix(callback, "console.") {
 		w.console(callback, argc, argv)

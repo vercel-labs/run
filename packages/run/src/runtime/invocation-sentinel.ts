@@ -21,7 +21,7 @@ const isPlainContextObject = (value: object): boolean => {
 
 const inspectSpecialContextObject = (
   value: object,
-): { hasMeaningfulLeaf: boolean; valid: boolean } | undefined => {
+): ContextInspection | undefined => {
   if (value instanceof Date) {
     const valid = Number.isFinite(value.getTime());
     return { hasMeaningfulLeaf: valid, valid };
@@ -40,14 +40,18 @@ const inspectSpecialContextObject = (
   return undefined;
 };
 
+interface ContextInspection {
+  hasMeaningfulLeaf: boolean;
+  valid: boolean;
+}
+
+type ContextVisits = WeakMap<object, ContextInspection>;
+
 const inspectCollection = (
   items: Iterable<unknown>,
-  seen: Set<unknown>,
-  inspect: (
-    item: unknown,
-    visited: Set<unknown>,
-  ) => { hasMeaningfulLeaf: boolean; valid: boolean },
-): { hasMeaningfulLeaf: boolean; valid: boolean } => {
+  seen: ContextVisits,
+  inspect: (item: unknown, visited: ContextVisits) => ContextInspection,
+): ContextInspection => {
   let count = 0;
   let hasMeaningfulLeaf = false;
   for (const item of items) {
@@ -65,8 +69,8 @@ const inspectCollection = (
 
 const inspectStrictContinuationContext = (
   value: unknown,
-  seen: Set<unknown>,
-): { hasMeaningfulLeaf: boolean; valid: boolean } => {
+  seen: ContextVisits,
+): ContextInspection => {
   if (value === undefined) {
     return { hasMeaningfulLeaf: false, valid: false };
   }
@@ -90,35 +94,37 @@ const inspectStrictContinuationContext = (
   if (special !== undefined) {
     return special;
   }
-  if (seen.has(value)) {
-    return { hasMeaningfulLeaf: false, valid: true };
+  const previous = seen.get(value);
+  if (previous) {
+    return previous;
   }
-  seen.add(value);
+  // A back-edge is not itself a meaningful leaf. Once the traversal finishes,
+  // other parents of the same object inherit its complete result.
+  seen.set(value, { hasMeaningfulLeaf: false, valid: true });
+  let items: Iterable<unknown>;
   if (Array.isArray(value) || value instanceof Set) {
-    return inspectCollection(value, seen, inspectStrictContinuationContext);
-  }
-  if (value instanceof Map) {
-    return inspectCollection(
-      [...value.entries()].flatMap(([k, v]) => [k, v]),
-      seen,
-      inspectStrictContinuationContext,
-    );
-  }
-  if (!isPlainContextObject(value)) {
+    items = value;
+  } else if (value instanceof Map) {
+    items = [...value.entries()].flatMap(([k, v]) => [k, v]);
+  } else if (isPlainContextObject(value)) {
+    items = Object.values(value);
+  } else {
     return { hasMeaningfulLeaf: false, valid: false };
   }
-  return inspectCollection(
-    Object.values(value),
+  const result = inspectCollection(
+    items,
     seen,
     inspectStrictContinuationContext,
   );
+  seen.set(value, result);
+  return result;
 };
 
 export const isValidStrictContinuationContext = (value: unknown): boolean => {
   if (value === undefined || value === null || value === '') {
     return false;
   }
-  const result = inspectStrictContinuationContext(value, new Set());
+  const result = inspectStrictContinuationContext(value, new WeakMap());
   return result.valid && result.hasMeaningfulLeaf;
 };
 

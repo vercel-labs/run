@@ -134,10 +134,9 @@ interface ManagedWorkerRun {
   result: Promise<RunResult>;
 }
 
-interface DecodedContinuation {
-  state: unknown;
-  transaction?: ContinuationDecodeTransaction;
-}
+type DecodedContinuation =
+  | { state: unknown; transaction?: never }
+  | { transaction: ContinuationDecodeTransaction; state?: never };
 
 let activeInvocations = 0;
 let terminatingWorkers = 0;
@@ -221,14 +220,41 @@ async function prepareExecution(
     return { ...prepare(false), resolutions: [] };
   }
   assertContinuationTokenSize(input.continuation, options.maxContinuationBytes);
-  const { state, transaction } = await decodeContinuation(
+  const decoded = await decodeContinuation(
     input,
     input.continuation,
     deadlineMs,
     options.timeoutMs,
   );
+  const { transaction } = decoded;
+  const finalize = async (operation: () => void | Promise<void>) => {
+    // Start cleanup even if the caller has already left. The race skips its
+    // callback on pre-abort, which can also happen inside the finalizer itself.
+    const pending = exitHostFunctionContext(async () => {
+      await operation();
+    });
+    if (input.abortSignal?.aborted || Date.now() >= deadlineMs) {
+      runInBackground(Promise.allSettled([pending]));
+      throw input.abortSignal?.aborted
+        ? new RunAbortedError()
+        : new RunTimeoutError(options.timeoutMs);
+    }
+    await raceContinuationOperation(
+      () => pending,
+      input.abortSignal,
+      deadlineMs,
+      options.timeoutMs,
+    );
+  };
   let commitStarted = false;
   try {
+    // Accessors on custom codec results must never be read again after validation.
+    let state: unknown;
+    try {
+      state = structuredClone(transaction ? transaction.state : decoded.state);
+    } catch {
+      throw new RunProtocolError('Continuation state could not be cloned.');
+    }
     const legacy =
       scopeHash !== originalScope &&
       isPlainRecord(state) &&
@@ -244,13 +270,7 @@ async function prepareExecution(
       input,
       options,
     );
-    let ownedState: RunContinuationState;
-    try {
-      ownedState = structuredClone(state);
-    } catch {
-      throw new RunProtocolError('Continuation state could not be cloned.');
-    }
-    const execution = prepare(legacy, ownedState);
+    const execution = prepare(legacy, state);
     if (transaction !== undefined) {
       if (input.abortSignal?.aborted) {
         throw new RunAbortedError();
@@ -259,12 +279,12 @@ async function prepareExecution(
         throw new RunTimeoutError(options.timeoutMs);
       }
       commitStarted = true;
-      await exitHostFunctionContext(() => transaction.commit());
+      await finalize(() => transaction.commit());
     }
     return { ...execution, resolutions: normalizedResolutions };
   } catch (error) {
     if (transaction !== undefined && !commitStarted) {
-      await exitHostFunctionContext(() => transaction.rollback());
+      await finalize(() => transaction.rollback());
     }
     throw error;
   }
@@ -301,7 +321,7 @@ async function decodeContinuation(
       timeoutMs,
       rollbackDiscardedTransaction,
     );
-    return { state: transaction.state, transaction };
+    return { transaction };
   } catch (error) {
     if (RunError.isInstance(error)) {
       throw error;
@@ -331,25 +351,27 @@ function assertAndNormalizeContinuationResolutions(
     ) {
       throw new RunProtocolError('An interruption resolution is malformed.');
     }
+    // Serializing the value may run user code. Bind it to the ID we checked,
+    // never to a second read from the caller's resolution object.
+    const { interruptionId, value } = resolution;
     if (
-      typeof resolution.interruptionId !== 'string' ||
-      !pendingIds.has(resolution.interruptionId) ||
-      seen.has(resolution.interruptionId)
+      typeof interruptionId !== 'string' ||
+      !pendingIds.has(interruptionId) ||
+      seen.has(interruptionId)
     ) {
       throw new RunProtocolError(
         'A resolution does not match exactly one pending interruption.',
-        { interruptionId: resolution.interruptionId },
+        { interruptionId },
       );
     }
-    const serializedValue = toJsonPayload(
-      resolution.value,
-      options.maxHostFunctionOutputBytes,
-      `Resolution "${resolution.interruptionId}"`,
-    );
-    seen.add(resolution.interruptionId);
+    seen.add(interruptionId);
     normalized.push({
-      interruptionId: resolution.interruptionId,
-      value: serializedValue,
+      interruptionId,
+      value: toJsonPayload(
+        value,
+        options.maxHostFunctionOutputBytes,
+        `Resolution "${interruptionId}"`,
+      ),
     });
   }
   if (pendingIds.size === 0 || seen.size === 0) {
@@ -581,10 +603,8 @@ function startWorkerRun({
   abortSignal,
   resolutions,
   continuationCodec,
-  continuationContext,
   continuationEnabled,
   continuationState,
-  requireContinuationContext,
   normalizedOptions,
   timeoutErrorMs,
   memoryReservation,
@@ -1335,14 +1355,6 @@ function startWorkerRun({
       );
     }
     if (
-      requireContinuationContext &&
-      !isValidStrictContinuationContext(continuationContext)
-    ) {
-      throw new RunProtocolError(
-        'A non-empty continuationContext without undefined values is required to create a continuation.',
-      );
-    }
-    if (
       continuationState !== undefined &&
       (replayedLedgerIndexes.size < initialLedgerLength ||
         appliedResolutionIds.size !== resolutionMap.size)
@@ -2015,6 +2027,16 @@ function createContinuationScopeHash(
     options.maxContinuationBytes,
     'Continuation context',
   );
+  // Validate the normalized snapshot that is actually included in the digest,
+  // not a mutable context object before serialization or after interruption.
+  if (
+    input.requireContinuationContext &&
+    !isValidStrictContinuationContext(continuationContext)
+  ) {
+    throw new TypeError(
+      'Runner requireContinuationContext is enabled; every run() call must provide a non-empty continuationContext without undefined values.',
+    );
+  }
   const hostFunctionManifest = [...input.hostFunctionManifest.keys()]
     .toSorted()
     .flatMap(namespace =>

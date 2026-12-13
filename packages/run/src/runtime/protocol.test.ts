@@ -201,11 +201,11 @@ describe('worker protocol hardening', () => {
   const syncRequest = {
     frameSeq: 1,
     invocationId: 'run-1',
-    sentinel: TEST_SENTINEL,
     kind: 1,
     name: 'tools.echo',
     payload: '[[1],"é"]',
     requestIndex: 1,
+    sentinel: TEST_SENTINEL,
     sequence: 1,
     type: 'sync-request',
   };
@@ -215,13 +215,13 @@ describe('worker protocol hardening', () => {
     { ...syncRequest, kind: 2, name: 'é', payload: '["é","<entry>"]' },
     { ...syncRequest, kind: 3, name: 'é', payload: '["é"]' },
     {
+      frameSeq: 1,
       hostFunctionName: syncRequest.name,
       inputJson: syncRequest.payload,
-      frameSeq: 1,
       invocationId: 'run-1',
-      sentinel: TEST_SENTINEL,
       requestId: 'request-1',
       requestIndex: 1,
+      sentinel: TEST_SENTINEL,
       type: 'host-function-request',
     },
   ])('bounds UTF-8 argument bytes for $type %#', message => {
@@ -244,8 +244,8 @@ describe('worker protocol hardening', () => {
       const message = {
         frameSeq: 1,
         invocationId: 'run-1',
-        sentinel: TEST_SENTINEL,
         line: 'é\n',
+        sentinel: TEST_SENTINEL,
         stream,
         type: 'console',
       };

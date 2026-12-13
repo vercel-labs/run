@@ -36,18 +36,12 @@ func (w *worker) run() (value string, problem *failure) {
 		}
 	}()
 
+	var owner *runtimeOwner
 	if w.warmed != nil && w.Options.MemoryLimitBytes == w.warmed.memLimit {
 		if !w.fastExit {
 			defer w.warmed.close()
 		}
-		if w.warmed.active == nil || *w.warmed.active != nil {
-			w.fatal = protocol()
-			panic(w.fatal)
-		}
-		*w.warmed.active = w
-		w.activeRef = w.warmed.active
-		w.module = w.warmed.module
-		w.configureVM()
+		owner = w.warmed.owner
 	} else {
 		var config wazero.RuntimeConfig
 		if w.interpret {
@@ -80,8 +74,13 @@ func (w *worker) run() (value string, problem *failure) {
 		if !w.fastExit {
 			defer r.Close(context.Background())
 		}
-		w.init(r)
+		var err error
+		owner, err = instantiateGuest(w.ctx, r)
+		must(err)
 	}
+	owner.bind(w)
+	defer owner.release(w)
+	w.configureVM()
 
 	det := w.handle("qjs_new_object")
 	w.set(det, "dateNowMs", w.number(w.Determinism.DateNowMs))

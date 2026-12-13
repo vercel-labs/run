@@ -11,13 +11,15 @@ func TestConsoleSurrogateWithinBudget(t *testing.T) {
 	m.Options.MaxConsoleOutputBytes = 4 // Three bytes plus the newline.
 	s := start(t, m)
 	var msg struct {
-		Type string
-		Line jsString
+		Type, InvocationID, Sentinel, Stream string
+		FrameSeq                             int
+		Line                                 jsString
+	}
+	if err := frame(s.stdout, &msg); err != nil || msg.Type != "console" || msg.Line != "\xed\xa0\x80\n" ||
+		msg.InvocationID != m.InvocationID || msg.Sentinel != m.Sentinel || msg.FrameSeq != s.inSeq || msg.Stream != "stdout" {
+		t.Fatalf("console frame: got %+v, %v", msg, err)
 	}
 	s.inSeq++
-	if err := frame(s.stdout, &msg); err != nil || msg.Type != "console" || msg.Line != "\xed\xa0\x80\n" {
-		t.Fatalf("console line: got %q, %v", msg.Line, err)
-	}
 	s.expect("result", fields{"success": true})
 }
 

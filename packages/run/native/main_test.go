@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"maps"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -198,7 +199,7 @@ func TestPrecompileAndCachedRun(t *testing.T) {
 	if err := precompile(cacheDir); err != nil {
 		t.Fatalf("precompile failed: %v", err)
 	}
-	// 1. Default 64 MiB limit exercises the prewarmed (*active = w) fast path
+	// 1. Default 64 MiB limit exercises the prewarmed fast path
 	// including host callbacks and cancellation.
 	mDefault := request(`const x = await tools.a(); return x + 2`)
 	mDefault.Options.MemoryLimitBytes = defaultMemoryLimitBytes
@@ -431,6 +432,120 @@ func TestRunMessageSentinelAndFrameSeqValidation(t *testing.T) {
 	}
 }
 
+func TestRuntimeOwner(t *testing.T) {
+	ctx := context.Background()
+	p, err := instantiatePrewarmed(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	o := p.owner
+	w := &worker{runMessage: request(""), ctx: ctx}
+	o.bind(w)
+	w.configureVM()
+	callCtx, mod := w.context, w.module
+	if o.current(callCtx, mod) != w {
+		t.Fatal("wrong runtime owner")
+	}
+	wantProtocol := func(name string, f func()) {
+		t.Helper()
+		defer func() {
+			if p, ok := recover().(*failure); !ok || p.Code != "RUN_PROTOCOL_ERROR" {
+				t.Fatalf("%s: expected protocol failure, got %v", name, p)
+			}
+		}()
+		f()
+	}
+	wantProtocol("already bound", func() { o.bind(&worker{ctx: ctx}) })
+	wantProtocol("missing caller", func() { o.current(ctx, mod) })
+	wantProtocol("wrong module", func() { o.current(callCtx, p.runtime.Module("env")) })
+	// Trigger a real guest callback after the runtime's owner has changed.
+	// A closure bound directly to w would bypass the runtime check.
+	o.active = &worker{}
+	w.fatal = nil
+	func() {
+		defer func() { _ = recover() }()
+		w.eval(`console.log("test")`, "test.js", 0)
+	}()
+	if w.fatal == nil || w.fatal.Code != "RUN_PROTOCOL_ERROR" {
+		t.Fatalf("callback accepted a different owner: %v", w.fatal)
+	}
+	o.release(w)
+	wantProtocol("after teardown", func() { o.current(callCtx, mod) })
+	wantProtocol("second claim", func() { o.bind(&worker{ctx: ctx}) })
+}
+
+func TestRuntimeOwnerReleasedOnUnwind(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	p, err := instantiatePrewarmed(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	w := &worker{runMessage: request(`throw new Error("failed")`), warmed: p, fastExit: true, ctx: ctx, cancel: cancel, out: io.Discard}
+	w.Options.MemoryLimitBytes = defaultMemoryLimitBytes
+	if _, problem := w.run(); problem == nil || problem.Code != "RUN_USER_SOURCE_ERROR" {
+		t.Fatalf("unexpected failure: %v", problem)
+	}
+	if p.owner.active != nil || p.owner.module != nil || w.module != nil || w.context != nil {
+		t.Fatal("retained runtime owner after fast-exit unwind")
+	}
+}
+
+func TestResponseVariantFields(t *testing.T) {
+	for _, variant := range []struct {
+		name string
+		typ  string
+		base fields
+	}{
+		{"cancel", "cancel", fields{}},
+		{"sync success", "sync-response", fields{"sequence": 1, "success": true, "payload": wireString("\xed\xa0\x80")}},
+		{"sync failure", "sync-response", fields{"sequence": 1, "success": false, "error": fail("", "bad", nil), "dateNowMs": 0}},
+		{"bridge success", "bridge-response", fields{"requestId": "test:bridge-1", "success": true, "valueJson": "[1]", "dateNowMs": 0}},
+		{"bridge failure", "bridge-response", fields{"requestId": "test:bridge-1", "success": false, "error": fail("", "bad", nil), "dateNowMs": 0}},
+	} {
+		t.Run(variant.name, func(t *testing.T) {
+			check := func(key string, value any, valid bool) {
+				t.Helper()
+				msg := maps.Clone(variant.base)
+				if key != "" {
+					msg[key] = value
+				}
+				var wire bytes.Buffer
+				sender := worker{runMessage: request(""), out: &wire, outSeq: 2}
+				sender.send(variant.typ, msg)
+				ctx, cancel := context.WithCancelCause(context.Background())
+				defer cancel(nil)
+				w := worker{runMessage: request(""), issuedBridge: 1, issuedSync: 1}
+				w.readResponses(&wire, cancel)
+				if !valid {
+					if context.Cause(ctx) != errProtocol || w.syncReply != nil || len(w.queued) != 0 {
+						t.Fatalf("accepted %s=%v in %s", key, value, variant.name)
+					}
+					return
+				}
+				if context.Cause(ctx) != context.Canceled { // cancel or EOF after the valid reply
+					t.Fatalf("rejected valid %s: %v", variant.name, context.Cause(ctx))
+				}
+				if variant.typ == "sync-response" && (w.syncReply == nil || (*w.syncReply.Success && *w.syncReply.Payload != "\xed\xa0\x80")) {
+					t.Fatal("missing or altered sync reply")
+				}
+				if variant.typ == "bridge-response" && len(w.queued) != 1 {
+					t.Fatal("missing bridge reply")
+				}
+			}
+			check("", nil, true)
+			for key, value := range (fields{"sequence": 0, "requestId": "", "dateNowMs": 0, "success": false, "error": fail("", "extra", nil), "payload": "[2]", "valueJson": "[3]"}) {
+				check(key, nil, false)
+				if _, present := variant.base[key]; !present {
+					check(key, value, variant.typ == "sync-response" && key == "dateNowMs")
+				}
+			}
+		})
+	}
+}
+
 func TestResponseIsolationFaultInjection(t *testing.T) {
 	t.Run("forged sentinel", func(t *testing.T) {
 		s := start(t, request(`return await tools.a()`))
@@ -509,12 +624,11 @@ func TestResponseIsolationFaultInjection(t *testing.T) {
 
 	t.Run("prewarmed active already claimed fails closed", func(t *testing.T) {
 		other := &worker{}
-		activePtr := other
 		w := &worker{
 			runMessage: request(`return 1`),
 			warmed: &prewarmed{
 				memLimit: 16 << 20,
-				active:   &activePtr,
+				owner:    &runtimeOwner{active: other},
 			},
 			ctx: context.Background(),
 		}

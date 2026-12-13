@@ -208,6 +208,8 @@ export type RunResult<OUTPUT = unknown, TOKEN = unknown> =
   | RunInterruptedResult<TOKEN>;
 
 export interface ContinuationCodec<TOKEN = unknown> {
+  /** Require a non-empty, authenticated continuationContext on the runner. */
+  readonly requiresContinuationContext?: boolean;
   encode(
     state: RunContinuationState,
     context?: ContinuationOperationContext,

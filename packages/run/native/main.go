@@ -66,6 +66,68 @@ type response struct {
 	Error                                   *failure
 }
 
+// Decode each field once, directly into its typed destination. In particular,
+// null is not an absent optional field, and payloads must retain JS code units.
+func (m *response) decode(dec *json.Decoder) error {
+	start, err := dec.Token()
+	if err != nil || start != json.Delim('{') {
+		return errProtocol
+	}
+	remaining := map[string]any{
+		"type": &m.Type, "invocationId": &m.InvocationID, "sentinel": &m.Sentinel, "frameSeq": &m.FrameSeq,
+		"requestId": &m.RequestID, "sequence": &m.Sequence, "success": &m.Success, "dateNowMs": &m.DateNowMs,
+		"payload": &m.Payload, "valueJson": &m.ValueJSON, "error": &m.Error,
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return errProtocol
+		}
+		name, ok := key.(string)
+		dst := remaining[name]
+		if !ok || dst == nil || dec.Decode(dst) != nil {
+			return errProtocol
+		}
+		delete(remaining, name)
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return errProtocol
+	}
+
+	has := func(key string) bool { return remaining[key] == nil }
+	var value *jsString
+	switch m.Type {
+	case "cancel":
+		if has("requestId") || has("sequence") || has("success") || has("dateNowMs") || has("payload") || has("valueJson") || has("error") {
+			return errProtocol
+		}
+		return nil
+	case "sync-response":
+		if m.Sequence < 1 || has("requestId") || has("valueJson") {
+			return errProtocol
+		}
+		value = m.Payload
+	case "bridge-response":
+		if m.RequestID == "" || m.DateNowMs == nil || has("sequence") || has("payload") {
+			return errProtocol
+		}
+		value = m.ValueJSON
+	default:
+		return errProtocol
+	}
+	if m.Success == nil || (has("dateNowMs") && (m.DateNowMs == nil || *m.DateNowMs < 0 || *m.DateNowMs > (1<<53)-1)) {
+		return errProtocol
+	}
+	if *m.Success {
+		if value == nil || *value == "" || has("error") {
+			return errProtocol
+		}
+	} else if m.Error == nil || has("payload") || has("valueJson") {
+		return errProtocol
+	}
+	return nil
+}
+
 func isWireSentinel(s string) bool {
 	if len(s) != 32 {
 		return false
@@ -112,12 +174,14 @@ func frame(r io.Reader, dest any) error {
 	if !utf8.Valid(b) {
 		return errors.New("invalid UTF-8")
 	}
-	if m, ok := dest.(*response); ok {
-		m.wireBytes = int(n) + 4
-	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(dest); err != nil {
+	if m, ok := dest.(*response); ok {
+		*m = response{wireBytes: int(n) + 4}
+		if err := m.decode(dec); err != nil {
+			return err
+		}
+	} else if err := dec.Decode(dest); err != nil {
 		return err
 	}
 	var extra any
@@ -288,30 +352,12 @@ func (w *worker) readResponses(r io.Reader, cancel context.CancelCauseFunc) {
 			return
 		}
 		expectedHostSeq++
-		switch m.Type {
-		case "cancel":
-			if m.RequestID != "" || m.Sequence != 0 || m.Success != nil || m.DateNowMs != nil || m.Payload != nil || m.ValueJSON != nil || m.Error != nil {
-				cancel(errProtocol)
-				return
-			}
+		if m.Type == "cancel" {
 			cancel(context.Canceled)
 			return
-		case "sync-response", "bridge-response":
-			if m.Success == nil ||
-				(!*m.Success && m.Error == nil) ||
-				(*m.Success && m.Error != nil) ||
-				(m.DateNowMs != nil && (*m.DateNowMs < 0 || *m.DateNowMs > (1<<53)-1)) ||
-				(m.Type == "sync-response" && ((*m.Success && m.Payload == nil) || m.Sequence < 1 || m.RequestID != "" || m.ValueJSON != nil)) ||
-				(m.Type == "bridge-response" && ((*m.Success && m.ValueJSON == nil) || m.RequestID == "" || m.DateNowMs == nil || m.Sequence != 0 || m.Payload != nil)) {
-				cancel(errProtocol)
-				return
-			}
-			if err := w.enqueue(m); err != nil {
-				cancel(err)
-				return
-			}
-		default:
-			cancel(errProtocol)
+		}
+		if err := w.enqueue(m); err != nil {
+			cancel(err)
 			return
 		}
 	}
@@ -511,7 +557,6 @@ type worker struct {
 	sandboxed bool
 	fastExit  bool
 	warmed    *prewarmed
-	activeRef **worker
 
 	// Reading stdin must never wait for guest progress: EOF or cancellation
 	// can arrive behind a response while the guest is spinning. Only the

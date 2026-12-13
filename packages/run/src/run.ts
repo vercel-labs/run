@@ -1,10 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { createSignedContinuationCodec } from './continuation-codec.js';
 import { exitHostFunctionContext } from './host-function-context.js';
-import {
-  createRunnerToken,
-  isValidStrictContinuationContext,
-} from './runtime/invocation-sentinel.js';
+import { createRunnerToken } from './runtime/invocation-sentinel.js';
 import type {
   HostFunctionSnapshot,
   InvokableHostFunction,
@@ -262,7 +259,8 @@ export const createRunner = <TOKEN = string>(
         }) as ContinuationCodec<TOKEN>));
   const continuationAudience = options.continuationAudience ?? 'run';
   const requireContinuationContext =
-    options.requireContinuationContext ?? false;
+    continuationCodec.requiresContinuationContext === true ||
+    options.requireContinuationContext === true;
   const syncHostFunctions: SyncHostFunctions =
     options.syncHostFunctions ?? Object.create(null);
   const {
@@ -311,14 +309,6 @@ export const createRunner = <TOKEN = string>(
         ) {
           throw new TypeError(
             'A module loader must have a non-empty identity to resume a continuation.',
-          );
-        }
-        if (
-          requireContinuationContext &&
-          !isValidStrictContinuationContext(copiedInput.continuationContext)
-        ) {
-          throw new TypeError(
-            'Runner requireContinuationContext is enabled; every run() call must provide a non-empty continuationContext without undefined values.',
           );
         }
         const value = await runManaged({

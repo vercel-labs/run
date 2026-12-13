@@ -14,6 +14,7 @@ const DEFAULT_MAX_AGE_MS = 60 * 60 * 1000;
 const DEFAULT_MAX_TOKEN_BYTES = 32 * 1024 * 1024;
 const DEFAULT_CLOCK_SKEW_MS = 60_000;
 const SIGNATURE_DOMAIN = 'run.continuation.v1\0';
+const SINGLE_USE_DOMAIN = 'run.continuation.single-use.v1\0';
 const ENVELOPE_KEYS = [
   'algorithm',
   'expiresAtMs',
@@ -29,6 +30,14 @@ export interface SignedContinuationCodecOptions {
   secret: string | Uint8Array;
   /** Previous HMAC keys accepted only for verification during key rotation. */
   verificationSecrets?: (string | Uint8Array)[];
+  /**
+   * Enable single-use, context-bound approvals. Atomically record this nonce
+   * in shared storage through expiresAtMs. Return true only for the first use.
+   */
+  consumeNonce?: (
+    nonce: string,
+    expiresAtMs: number,
+  ) => boolean | Promise<boolean>;
   maxAgeMs?: number;
   maxTokenBytes?: number;
   /** Allowed positive clock skew for issued-at validation. @defaultValue `60_000` */
@@ -72,11 +81,8 @@ const throwIfOperationAborted = (
   }
 };
 
-const sign = (body: string, secret: Uint8Array): string =>
-  createHmac('sha256', secret)
-    .update(SIGNATURE_DOMAIN)
-    .update(body)
-    .digest('base64url');
+const sign = (body: string, secret: Uint8Array, domain: string): string =>
+  createHmac('sha256', secret).update(domain).update(body).digest('base64url');
 
 const decodeBase64Url = (value: string, label: string): Buffer => {
   if (!/^[A-Za-z0-9_-]+$/u.test(value)) {
@@ -93,6 +99,7 @@ const verifySignature = (
   body: string,
   signature: string,
   secrets: Uint8Array[],
+  domain: string,
 ): boolean => {
   let received: Buffer;
   try {
@@ -102,7 +109,7 @@ const verifySignature = (
   }
   let valid = false;
   for (const secret of secrets) {
-    const expected = Buffer.from(sign(body, secret), 'base64url');
+    const expected = Buffer.from(sign(body, secret, domain), 'base64url');
     const sameLength = received.byteLength === expected.byteLength;
     const candidate = sameLength ? received : Buffer.alloc(expected.byteLength);
     const equal = timingSafeEqual(candidate, expected);
@@ -228,65 +235,124 @@ export const createSignedContinuationCodec = (
     );
   }
 
-  return {
-    decode(token) {
-      if (typeof token !== 'string') {
-        throw new RunProtocolError('Continuation token must be a string.');
-      }
-      assertTokenLength(token, maxTokenBytes);
-      const separator = token.lastIndexOf('.');
-      if (separator <= 0) {
-        throw new RunProtocolError('Continuation token is malformed.');
-      }
-      const body = token.slice(0, separator);
-      const signature = token.slice(separator + 1);
-      const bodyBytes = decodeBase64Url(body, 'Continuation payload');
-      if (!verifySignature(body, signature, secrets)) {
-        throw new RunProtocolError('Continuation signature is invalid.');
-      }
-      let payload: unknown;
-      try {
-        payload = parseJson(bodyBytes.toString('utf8'));
-      } catch {
-        throw new RunProtocolError('Continuation payload is malformed.');
-      }
-      if (!isEnvelope(payload)) {
-        throw new RunProtocolError('Continuation envelope is invalid.');
-      }
-      if (Buffer.from(canonicalJson(payload)).toString('base64url') !== body) {
-        throw new RunProtocolError(
-          'Continuation payload is not canonically encoded.',
-        );
-      }
-      const now = Date.now();
-      if (payload.expiresAtMs <= now) {
+  const { consumeNonce } = options;
+  if (consumeNonce !== undefined && typeof consumeNonce !== 'function') {
+    throw new TypeError('Continuation consumeNonce must be a function.');
+  }
+  // A runner sharing the key but not the nonce store must not be able to
+  // resume a protected token as an ordinary replayable bearer token.
+  const domain = consumeNonce ? SINGLE_USE_DOMAIN : SIGNATURE_DOMAIN;
+  const verify = (token: string) => {
+    if (typeof token !== 'string') {
+      throw new RunProtocolError('Continuation token must be a string.');
+    }
+    assertTokenLength(token, maxTokenBytes);
+    const separator = token.lastIndexOf('.');
+    if (separator <= 0) {
+      throw new RunProtocolError('Continuation token is malformed.');
+    }
+    const body = token.slice(0, separator);
+    const signature = token.slice(separator + 1);
+    const bodyBytes = decodeBase64Url(body, 'Continuation payload');
+    if (!verifySignature(body, signature, secrets, domain)) {
+      throw new RunProtocolError('Continuation signature is invalid.');
+    }
+    let payload: unknown;
+    try {
+      payload = parseJson(bodyBytes.toString('utf8'));
+    } catch {
+      throw new RunProtocolError('Continuation payload is malformed.');
+    }
+    if (!isEnvelope(payload)) {
+      throw new RunProtocolError('Continuation envelope is invalid.');
+    }
+    if (Buffer.from(canonicalJson(payload)).toString('base64url') !== body) {
+      throw new RunProtocolError(
+        'Continuation payload is not canonically encoded.',
+      );
+    }
+    const now = Date.now();
+    if (payload.expiresAtMs <= now) {
+      throw new RunProtocolError('Continuation has expired.');
+    }
+    if (payload.issuedAtMs > now + clockSkewMs) {
+      throw new RunProtocolError('Continuation was issued in the future.');
+    }
+    if (payload.expiresAtMs - payload.issuedAtMs > maxAgeMs) {
+      throw new RunProtocolError('Continuation lifetime is invalid.');
+    }
+    return payload;
+  };
+  const encode = (state: RunContinuationState) => {
+    const issuedAtMs = Date.now();
+    const payload = {
+      algorithm: 'HS256',
+      expiresAtMs: issuedAtMs + maxAgeMs,
+      format: 'run-continuation',
+      issuedAtMs,
+      nonce: randomBytes(16).toString('hex'),
+      state: structuredClone(state),
+      version: 1,
+    };
+    const body = Buffer.from(canonicalJson(payload)).toString('base64url');
+    const signature = sign(body, primarySecret, domain);
+    const token = `${body}.${signature}`;
+    assertTokenLength(token, maxTokenBytes);
+    return token;
+  };
+  if (!consumeNonce) {
+    return { decode: token => structuredClone(verify(token).state), encode };
+  }
+
+  const decodeTransaction = (
+    token: string,
+    context?: ContinuationOperationContext,
+  ): ContinuationDecodeTransaction => {
+    throwIfOperationAborted(context);
+    const { state, nonce, expiresAtMs } = verify(token);
+    let released = false;
+    let committed: Promise<void> | undefined;
+    const consume = async () => {
+      throwIfOperationAborted(context);
+      if (Date.now() >= expiresAtMs) {
         throw new RunProtocolError('Continuation has expired.');
       }
-      if (payload.issuedAtMs > now + clockSkewMs) {
-        throw new RunProtocolError('Continuation was issued in the future.');
+      if ((await consumeNonce(nonce, expiresAtMs)) !== true) {
+        throw new RunProtocolError('Continuation has already been consumed.');
       }
-      if (payload.expiresAtMs - payload.issuedAtMs > maxAgeMs) {
-        throw new RunProtocolError('Continuation lifetime is invalid.');
+      throwIfOperationAborted(context);
+      if (Date.now() >= expiresAtMs) {
+        throw new RunProtocolError('Continuation has expired.');
       }
-      return structuredClone(payload.state);
+    };
+    return {
+      commit() {
+        if (released) {
+          throw new RunProtocolError(
+            'Cannot commit a released continuation transaction.',
+          );
+        }
+        committed ??= consume();
+        return committed;
+      },
+      rollback() {
+        // No external claim until the runner validates scope and resolutions.
+        if (!committed) {
+          released = true;
+        }
+      },
+      state,
+    };
+  };
+  return {
+    async decode(token, context) {
+      const transaction = decodeTransaction(token, context);
+      await transaction.commit();
+      return transaction.state;
     },
-    encode(state) {
-      const issuedAtMs = Date.now();
-      const payload = {
-        algorithm: 'HS256',
-        expiresAtMs: issuedAtMs + maxAgeMs,
-        format: 'run-continuation',
-        issuedAtMs,
-        nonce: randomBytes(16).toString('hex'),
-        state: structuredClone(state),
-        version: 1,
-      };
-      const body = Buffer.from(canonicalJson(payload)).toString('base64url');
-      const signature = sign(body, primarySecret);
-      const token = `${body}.${signature}`;
-      assertTokenLength(token, maxTokenBytes);
-      return token;
-    },
+    decodeTransaction,
+    encode,
+    requiresContinuationContext: true,
   };
 };
 
