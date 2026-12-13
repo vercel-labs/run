@@ -97,19 +97,20 @@ security scan. A local `@banned-pattern-ignore` is accepted only when it states
 a concrete safety reason and suppresses an actual finding; stale suppressions
 fail the scan.
 
-CI tasks are defined in `turbo.json`. Vercel CI runs the tasks tagged `ci`:
-lint and formatting, package type-checking, and source and packaged-runtime tests
-on Node.js 20.19, 22, 24 and Bun. The private packages in `tools/test-*` pin their
-runtimes through `devEngines.runtime`; `pnpm install` downloads them and records
-their checksums in the lockfile. Change a runtime version there and run
-`pnpm install` to update it. Each runtime's tests depend on the shared package
-build and have separate cache entries. Release and website installs exclude the
-matrix packages so they do not download the test runtimes. GitHub Actions
-handles releases.
+Vercel CI runs the tasks tagged `ci` in `turbo.json`: lint and formatting,
+package type-checking, and native artifact verification after the shared build.
+The Native runtime workflow in GitHub Actions runs the source and package suites
+on macOS and Windows, and the full Node.js 20.19, 22, 24 and Bun matrix on
+Ubuntu. The Ubuntu job installs Bubblewrap and runs the tests on the same
+machine, since the Linux runner requires `/usr/bin/bwrap` and user namespaces.
 
-Run the matrix locally with `pnpm test:matrix`, which runs one runtime at a time
-to bound CPU and memory use. Vercel CI runs each task on its own machine, so the
-runtime tasks can run in parallel there.
+Run the matrix locally with `pnpm test:matrix`. It shares one package build
+and runs one runtime at a time to bound CPU and memory use. The private
+packages in `tools/test-*` pin their runtimes through `devEngines.runtime`;
+`pnpm install` downloads them and records their checksums in the lockfile.
+Change a runtime version there and run `pnpm install` to update it. Release
+and website installs exclude the matrix packages.
+
 Fork pull requests require approval of the Vercel CI run separately from any
 deployment approval.
 

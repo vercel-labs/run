@@ -39,7 +39,12 @@ jobs:
           cache-dependency-path: packages/run/native/go.sum
 
       - name: Install dependencies
+        if: runner.os != 'Linux'
         run: pnpm install --filter run-workspace --filter run... --frozen-lockfile
+
+      - name: Install dependencies and pinned test runtimes
+        if: runner.os == 'Linux'
+        run: pnpm install --filter run-workspace --filter run... --filter './tools/*' --frozen-lockfile
 
       - name: Install Bubblewrap
         if: runner.os == 'Linux'
@@ -88,7 +93,13 @@ jobs:
         run: go test -mod=readonly -race ./...
 
       - name: Run source and package tests
+        if: runner.os != 'Linux'
         run: pnpm --filter run test:ci
+
+      # Use the verified build above and run every runtime with real Bubblewrap.
+      - name: Run source and package tests on Node.js 20, 22, 24 and Bun
+        if: runner.os == 'Linux'
+        run: pnpm test:matrix --only --force --continue
 
       - name: Verify installed tarball and bundled app
         if: runner.os == 'Linux'

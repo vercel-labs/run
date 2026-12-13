@@ -15,21 +15,21 @@
     "run#type-check": {
       "tags": ["ci"]
     },
+    "run#verify:native": {
+      "dependsOn": ["build"],
+      "tags": ["ci"]
+    },
     "@run/test-node-20#test": {
-      "dependsOn": ["^build"],
-      "tags": ["ci", "ci:cpus:4"]
+      "dependsOn": ["^build"]
     },
     "@run/test-node-22#test": {
-      "dependsOn": ["^build"],
-      "tags": ["ci", "ci:cpus:4"]
+      "dependsOn": ["^build"]
     },
     "@run/test-node-24#test": {
-      "dependsOn": ["^build"],
-      "tags": ["ci", "ci:cpus:4"]
+      "dependsOn": ["^build"]
     },
     "@run/test-bun#test": {
-      "dependsOn": ["^build"],
-      "tags": ["ci"]
+      "dependsOn": ["^build"]
     }
   }
 }
