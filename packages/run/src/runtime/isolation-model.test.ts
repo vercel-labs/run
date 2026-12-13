@@ -248,7 +248,8 @@ describe('2-tenant bounded exhaustive isolation model', () => {
             a2: async () => await a2.promise,
           },
         },
-        source: '/* TENANT_A */ return 1;',
+        // The modeled worker sees transformed source; Bun strips comments.
+        source: 'return "TENANT_A";',
       });
 
       const runB = runnerB.run({
@@ -257,7 +258,7 @@ describe('2-tenant bounded exhaustive isolation model', () => {
             b1: async () => await b1.promise,
           },
         },
-        source: '/* TENANT_B */ return 2;',
+        source: 'return "TENANT_B";',
       });
 
       await setImmediate();
