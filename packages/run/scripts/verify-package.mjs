@@ -227,7 +227,8 @@ try {
     )}\n`,
   );
 } finally {
-  await rm(directory, { force: true, recursive: true });
+  // Windows can keep the installed executable locked briefly after the host exits.
+  await rm(directory, { force: true, maxRetries: 8, recursive: true });
 }
 
 async function assertPortableSourceMaps(root) {

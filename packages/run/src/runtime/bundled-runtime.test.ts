@@ -35,7 +35,8 @@ describe('bundled runtime', () => {
       const { stdout } = await execFileAsync(process.execPath, [script]);
       expect(stdout).toBe('{"status":"completed","value":42}');
     } finally {
-      await rm(directory, { force: true, recursive: true });
+      // Windows can keep the copied executable locked briefly after the host exits.
+      await rm(directory, { force: true, maxRetries: 8, recursive: true });
     }
   });
 
