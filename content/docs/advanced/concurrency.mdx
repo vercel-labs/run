@@ -84,6 +84,11 @@ Choose the cap with both QuickJS memory and worker overhead in mind. A worker
 can consume more memory than the configured guest `memoryLimitBytes`, so
 `memoryLimitBytes` is not the total cost of an invocation.
 
+Standby processes and background compilation use only spare worker slots and
+estimated memory. A new invocation can claim a pristine standby or reclaim
+capacity from background work. `setMaxWorkers(1)` disables both kinds of
+background work. An existing compiled cache can still be used.
+
 ## Admission
 
 An invocation keeps its worker while awaiting host functions. Lower-priority

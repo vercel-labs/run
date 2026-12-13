@@ -5,6 +5,7 @@ import {
   encodeFrame,
   FrameReader,
   launchCommand,
+  measureJsonBytes,
 } from './process-worker.js';
 import { assertWorkerToMainMessage } from './protocol-validation.js';
 
@@ -38,6 +39,57 @@ describe('standalone process transport', () => {
       reader.finish();
     }
   });
+  it('preflights the exact escaped UTF-8 size, including keys and nested fields', () => {
+    for (const value of [
+      request,
+      { payload: '\uD800\uD800\uDFFF\uDFFF', sequence: 1 },
+      {
+        hostFunctionNamespaces: ['é', '🌑', '\\', '"'],
+        wrappedSource: '\b\f\n\r\t',
+      },
+      {
+        error: {
+          details: { 'a"b': [true, false, null, 0] },
+          message: '\u0000\u001F',
+        },
+      },
+      { valueJson: JSON.stringify(['\\', 'é', '\uDFFF']) },
+    ]) {
+      const bytes = Buffer.byteLength(JSON.stringify(value));
+      expect(measureJsonBytes(value, bytes)).toBe(bytes);
+      expect(() => measureJsonBytes(value, bytes - 1)).toThrowError(
+        expect.objectContaining({ code: 'RUN_PROTOCOL_ERROR' }),
+      );
+    }
+  });
+
+  it('rejects oversized escaped frames before serializing the envelope', () => {
+    // A raw 11 MiB string expands past the 64 MiB wire cap.
+    const wrappedSource = '\u0000'.repeat(11 * 1024 * 1024);
+    const frame = { wrappedSource };
+    Object.defineProperty(frame, 'toJSON', {
+      value() {
+        throw new Error('Unexpected serialization');
+      },
+    });
+    expect(() => encodeFrame(frame)).toThrowError(
+      expect.objectContaining({ code: 'RUN_PROTOCOL_ERROR' }),
+    );
+  });
+
+  it('rejects an impossible body length from the header alone for small limits', () => {
+    const reader = new FrameReader({
+      maxConsoleOutputBytes: 128,
+      maxHostFunctionInputBytes: 1024,
+      maxResultBytes: 1024,
+    });
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(64 * 1024 * 1024);
+    expect(() => [...reader.read(header)]).toThrowError(
+      expect.objectContaining({ code: 'RUN_PROTOCOL_ERROR' }),
+    );
+  });
+
   it('rejects every incomplete frame at EOF', () => {
     const data = encodeFrame(request);
     for (let i = 1; i < data.length; i += 1) {

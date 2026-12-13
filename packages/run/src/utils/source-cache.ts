@@ -78,11 +78,18 @@ const extractTransformedFunctionBody = (
     .replace(/\n$/u, '');
 };
 
-const stripSnippetTypes = (source: string, moduleMode: boolean): string => {
+const stripSnippetTypes = (
+  source: string,
+  moduleMode: boolean,
+  hasLoneSurrogate: boolean,
+): string => {
   const { stripTypeScriptTypes } = nodeModule as typeof nodeModule & {
     stripTypeScriptTypes?: (source: string) => string;
   };
-  if (stripTypeScriptTypes !== undefined) {
+  // The native Node and Bun transforms convert lone surrogates to U+FFFD.
+  // Use the UTF-16 TypeScript fallback for these snippets only. If the optional
+  // peer isn't installed, leave the original JavaScript for QuickJS to parse.
+  if (stripTypeScriptTypes !== undefined && !hasLoneSurrogate) {
     if (moduleMode) {
       try {
         return stripTypeScriptTypes(source);
@@ -107,7 +114,7 @@ const stripSnippetTypes = (source: string, moduleMode: boolean): string => {
     return stripped.slice(prefix.length, -suffix.length);
   }
 
-  if (bunTypeScriptTranspiler === undefined) {
+  if (bunTypeScriptTranspiler === undefined || hasLoneSurrogate) {
     try {
       typeScriptRuntime ??= require('typescript') as typeof ts;
     } catch {
@@ -164,10 +171,20 @@ export const assertSourceSize = (
   }
 };
 
-export const transformSource = (source: string, moduleMode = false): string => {
+export const transformSource = (
+  source: string,
+  moduleMode = false,
+  legacy = false,
+): string => {
+  // Older continuations must use the same host transform that recorded the
+  // ledger. Never cache its output under a lossless transform key.
+  if (legacy) {
+    return stripSnippetTypes(source, moduleMode, false);
+  }
   const hash = createHash('sha256')
     .update(moduleMode ? 'strip-module:' : 'strip:')
-    .update(source)
+    // Unlike UTF-8, this distinguishes lone surrogates from each other and U+FFFD.
+    .update(source, 'utf16le')
     .digest('hex');
   const cached = transformedSourceCache.get(hash);
   if (cached !== undefined) {
@@ -176,7 +193,11 @@ export const transformSource = (source: string, moduleMode = false): string => {
     return cached.source;
   }
 
-  const transformed = stripSnippetTypes(source, moduleMode);
+  const transformed = stripSnippetTypes(
+    source,
+    moduleMode,
+    /\p{Cs}/u.test(source),
+  );
   const transformedBytes = byteLength(transformed);
   if (transformedBytes <= MAX_CACHE_ENTRY_BYTES) {
     transformedSourceCache.set(hash, {

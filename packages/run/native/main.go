@@ -26,7 +26,7 @@ var sourceDigest = "dev"
 type fields map[string]any
 type runMessage struct {
 	Type, InvocationID, SourceType, BridgeRequestAccounting string
-	WrappedSource                                           string
+	WrappedSource                                           jsString
 	HostFunctionNamespaces, SyncHostFunctionNamespaces      []string
 	Determinism                                             struct {
 		DateNowMs  int64
@@ -53,7 +53,7 @@ type response struct {
 	Sequence                      int
 	Success                       *bool
 	DateNowMs                     *int64
-	Payload, ValueJSON            *string
+	Payload, ValueJSON            *jsString
 	Error                         *failure
 }
 
@@ -125,6 +125,10 @@ func stringFitsFrame(envelopeBytes int, value string) bool {
 			remaining--
 		case c < 32:
 			remaining -= 5
+		case startsWithSurrogate(value[i:]):
+			// wireString encodes a three-byte WTF-8 unit as one six-byte escape.
+			remaining -= 3
+			i += 2
 		case c >= utf8.RuneSelf:
 			r, size := utf8.DecodeRuneInString(value[i:])
 			i += size - 1
@@ -151,7 +155,7 @@ func (w *worker) syncRequestFits(kind int, name, payload string) bool {
 		"sequence":     w.sequence + 1,
 		"requestIndex": w.requests + 1,
 		"kind":         kind,
-		"name":         name,
+		"name":         wireString(name),
 		"payload":      "",
 	}))
 	return stringFitsFrame(envelope, payload)
@@ -163,7 +167,7 @@ func (w *worker) hostRequestFits(name, input string) bool {
 	envelope := len(encode(fields{
 		"type":             "host-function-request",
 		"invocationId":     w.InvocationID,
-		"hostFunctionName": name,
+		"hostFunctionName": wireString(name),
 		"inputJson":        "",
 		"requestId":        id,
 		"requestIndex":     nextRequest,
@@ -172,8 +176,13 @@ func (w *worker) hostRequestFits(name, input string) bool {
 }
 
 func (w *worker) sendFrame(kind string, msg fields) error {
-	if kind == "result" && msg["success"] == true && !w.resultFits(msg["valueJson"].(string)) {
-		msg = fields{"success": false, "error": fail("RUN_SERIALIZATION_ERROR", fmt.Sprintf("Encoded result exceeds the %d byte frame limit.", maxFrame), fields{"maxBytes": maxFrame})}
+	if kind == "result" && msg["success"] == true {
+		value := msg["valueJson"].(string)
+		if w.resultFits(value) {
+			msg["valueJson"] = wireString(value)
+		} else {
+			msg = fields{"success": false, "error": fail("RUN_SERIALIZATION_ERROR", fmt.Sprintf("Encoded result exceeds the %d byte frame limit.", maxFrame), fields{"maxBytes": maxFrame})}
+		}
 	}
 	if msg == nil {
 		msg = fields{}

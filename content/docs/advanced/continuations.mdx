@@ -137,6 +137,11 @@ loader identity, audience, and continuation context must match when the run
 resumes. A mismatch rejects the continuation before the interrupted host
 function is invoked.
 
+For continuations created by the worker-thread runtime from source containing
+unpaired UTF-16 surrogates, resume on the same host runtime and version. Older
+Node.js and Bun transforms handled these code units differently, and the token
+does not record which transform was used. New runs preserve the code units.
+
 Host function implementations are not compared. Deployments must preserve
 compatible behavior for interrupted host functions while old continuations
 remain valid.

@@ -5,6 +5,8 @@ import {
   createRuntimeWorker,
   getSandboxMode,
   getStandbyWorkerCount,
+  measureJsonBytes,
+  reclaimBackgroundWorkers,
 } from './process-worker.js';
 import type { RuntimeWorker as Worker } from './process-worker.js';
 import { normalizeUserSourceStack } from './source-stack.js';
@@ -56,6 +58,7 @@ import type {
   ContinuationOperationContext,
 } from '../types.js';
 import {
+  canReclaimWorkerMemory,
   getMaxWorkers,
   markWorkerMemoryStarted,
   releaseWorkerMemory,
@@ -173,19 +176,35 @@ export function getRuntimeDiagnostics(): {
   };
 }
 
-async function readContinuation(
+async function prepareExecution(
   input: InternalRunInput,
   options: NormalizedRunOptions,
   deadlineMs: number,
-  scopeHash: string,
-): Promise<RunContinuationState | undefined> {
+  moduleMode: boolean,
+) {
+  const originalScope = createContinuationScopeHash(input, options);
+  // Prior transforms differed on lone surrogates across Node and Bun. Bind
+  // lossless execution to a distinct digest only for affected source. Keep
+  // the original scope and transform throughout an existing workflow.
+  const scopeHash = /\p{Cs}/u.test(input.source)
+    ? createHash('sha256')
+        .update('run:source-utf16:')
+        .update(originalScope)
+        .update(input.source, 'utf16le')
+        .digest('hex')
+    : originalScope;
+  const prepare = (legacy: boolean, state?: RunContinuationState) => {
+    const source = transformSource(input.source, moduleMode, legacy);
+    assertSourceSize(source, options.maxSourceBytes);
+    return { scopeHash: legacy ? originalScope : scopeHash, source, state };
+  };
   if (input.continuation === undefined) {
     if ((input.resolutions?.length ?? 0) > 0) {
       throw new RunProtocolError(
         'Interruption resolutions require a continuation.',
       );
     }
-    return undefined;
+    return prepare(false);
   }
   assertContinuationTokenSize(input.continuation, options.maxContinuationBytes);
   const { state, transaction } = await decodeContinuation(
@@ -196,8 +215,18 @@ async function readContinuation(
   );
   let commitStarted = false;
   try {
-    assertContinuationState(state, input.source, scopeHash, options);
+    const legacy =
+      scopeHash !== originalScope &&
+      isPlainRecord(state) &&
+      state.scopeHash === originalScope;
+    assertContinuationState(
+      state,
+      input.source,
+      legacy ? originalScope : scopeHash,
+      options,
+    );
     assertContinuationResolutions(state, input, options);
+    const execution = prepare(legacy, state);
     if (transaction !== undefined) {
       if (input.abortSignal?.aborted) {
         throw new RunAbortedError();
@@ -208,7 +237,7 @@ async function readContinuation(
       commitStarted = true;
       await transaction.commit();
     }
-    return state;
+    return execution;
   } catch (error) {
     if (transaction !== undefined && !commitStarted) {
       await transaction.rollback();
@@ -400,11 +429,27 @@ export async function runManaged(input: InternalRunInput): Promise<RunResult> {
       },
     );
   }
-  const maxWorkers = getMaxWorkers({
-    activeInvocations,
-    additionalMemoryBytes: syncBridgeBytes,
-    memoryLimitBytes: normalizedOptions.memoryLimitBytes,
-  });
+  const capacity = () =>
+    getMaxWorkers({
+      activeInvocations,
+      additionalMemoryBytes: syncBridgeBytes,
+      memoryLimitBytes: normalizedOptions.memoryLimitBytes,
+    });
+  let maxWorkers = capacity();
+  // Live memory can include a speculative child. Recheck after reclaiming it,
+  // but never queue behind other invocations or bypass the hard worker cap.
+  if (canReclaimWorkerMemory(maxWorkers, reserveWorkers)) {
+    const draining = reclaimBackgroundWorkers();
+    if (draining) {
+      await raceContinuationOperation(
+        () => draining,
+        input.abortSignal,
+        deadlineMs,
+        normalizedOptions.timeoutMs,
+      );
+      maxWorkers = capacity();
+    }
+  }
   if (activeInvocations >= maxWorkers) {
     throw new RunConcurrencyError(maxWorkers);
   }
@@ -431,17 +476,15 @@ export async function runManaged(input: InternalRunInput): Promise<RunResult> {
     const sourceType =
       input.sourceType ??
       (input.moduleLoader === undefined ? 'function-body' : 'module');
-    const transformedSource = transformSource(
-      input.source,
-      sourceType === 'module',
-    );
-    assertSourceSize(transformedSource, normalizedOptions.maxSourceBytes);
-    const scopeHash = createContinuationScopeHash(input, normalizedOptions);
-    const continuationState = await readContinuation(
+    const {
+      source: transformedSource,
+      scopeHash,
+      state: continuationState,
+    } = await prepareExecution(
       input,
       normalizedOptions,
       deadlineMs,
-      scopeHash,
+      sourceType === 'module',
     );
     const normalizedResolutions = (input.resolutions ?? []).map(resolution => ({
       interruptionId: resolution.interruptionId,
@@ -743,7 +786,7 @@ function startWorkerRun({
 
   const onMessage = bindInvocationContext((value: unknown) => {
     try {
-      assertWorkerToMainMessage(value);
+      assertWorkerToMainMessage(value, normalizedOptions);
     } catch (error) {
       failTerminal(error);
       return;
@@ -1352,6 +1395,8 @@ function startWorkerRun({
         bridgeOutput = transformSource(output, true);
         assertSourceSize(bridgeOutput, normalizedOptions.maxSourceBytes);
       }
+      // Module source is itself a JSON string nested in the response frame.
+      measureJsonBytes(bridgeOutput);
       const encodedOutput = JSON.stringify(bridgeOutput);
       assertJsonPayloadSize(
         encodedOutput,
@@ -1746,5 +1791,5 @@ function deserializeResultError(message: WorkerResultMessage): Error {
 }
 
 function ledgerEntryBytes(entry: RunLedgerEntry): number {
-  return Buffer.byteLength(JSON.stringify(entry));
+  return measureJsonBytes(entry, Number.MAX_SAFE_INTEGER);
 }

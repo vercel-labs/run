@@ -8,13 +8,17 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { RunBridgeLimitError, RunProtocolError } from '../errors.js';
+import {
+  MAX_SERIALIZED_ERROR_BYTES,
+  RunBridgeLimitError,
+  RunProtocolError,
+} from '../errors.js';
 import { createPromiseWithResolvers } from '../utils/promise-with-resolvers.js';
 import { parseJson } from '../utils/parse-json.js';
 import { wrapUserCode } from './guest-sources.js';
-import { getStandbyWorkerBudget } from './max-workers.js';
+import { getStandbyWorkerBudget, onWorkerLimitChange } from './max-workers.js';
 import { assertMainToWorkerMessage } from './protocol-validation.js';
-import type { MainToWorkerMessage } from './protocol.js';
+import type { MainToWorkerMessage, WorkerRunMessage } from './protocol.js';
 
 const {
   lstatSync,
@@ -167,14 +171,39 @@ const createLaunchError = (detail?: string): Error => {
   );
 };
 
+// The message kind isn't known until the body arrives. Allow the largest
+// configured field with worst-case JSON escaping, plus 8 KiB for the escaped
+// 1 KiB binding name, generated IDs, counters and envelope. Exact per-kind
+// limits are checked by the protocol validator after decoding.
+type FrameLimits = Pick<
+  WorkerRunMessage['options'],
+  'maxHostFunctionInputBytes' | 'maxConsoleOutputBytes' | 'maxResultBytes'
+>;
+
 // Frames are length-prefixed, not line-delimited. Hold at most one partial
 // frame. Reject oversized announcements before allocating or parsing a body.
 export class FrameReader {
+  private readonly maxBytes: number;
   private readonly header = Buffer.alloc(4);
   private headerBytes = 0;
   private body: Buffer | undefined;
   private offset = 0;
   private readonly decoder = new TextDecoder('utf-8', { fatal: true });
+
+  constructor(limits?: FrameLimits) {
+    this.maxBytes = limits
+      ? Math.min(
+          MAX_FRAME,
+          8192 +
+            Math.max(
+              MAX_SERIALIZED_ERROR_BYTES,
+              6 * limits.maxHostFunctionInputBytes,
+              6 * limits.maxConsoleOutputBytes,
+              6 * limits.maxResultBytes,
+            ),
+        )
+      : MAX_FRAME;
+  }
 
   *read(chunk: Buffer): Generator<unknown> {
     let pos = 0;
@@ -192,7 +221,7 @@ export class FrameReader {
           return;
         }
         const size = this.header.readUInt32BE();
-        if (!size || size > MAX_FRAME) {
+        if (!size || size > this.maxBytes) {
           throw invalidFrame();
         }
         this.body = Buffer.alloc(size);
@@ -222,7 +251,66 @@ export class FrameReader {
   }
 }
 
+// Count the validated, plain protocol data before allocating escaped JSON.
+// A code unit can expand to six bytes, so raw UTF-8 length alone isn't enough.
+function stringBytes(text: string, remaining: number): number {
+  if (text.length + 2 > remaining) {
+    throw invalidFrame();
+  }
+  let bytes = Buffer.byteLength(text) + 2;
+  if (/["\\\p{Cc}\p{Cs}]/u.test(text)) {
+    for (const character of text) {
+      const code = character.codePointAt(0) as number;
+      if (character === '"' || character === '\\') {
+        bytes += 1;
+      } else if (code < 32) {
+        bytes += '\b\t\n\f\r'.includes(character) ? 1 : 5;
+      } else if (code >= 55_296 && code <= 57_343) {
+        // JSON.stringify escapes lone surrogates; Buffer counted U+FFFD.
+        bytes += 3;
+      }
+      if (bytes > remaining) {
+        throw invalidFrame();
+      }
+    }
+  }
+  return bytes;
+}
+
+/** @internal */
+export function measureJsonBytes(value: unknown, limit = MAX_FRAME): number {
+  let bytes = 0;
+  function count(item: unknown): void {
+    if (typeof item === 'string') {
+      bytes += stringBytes(item, limit - bytes);
+    } else if (Array.isArray(item)) {
+      bytes += 2 + Math.max(0, item.length - 1);
+      for (const entry of item) {
+        count(entry ?? null);
+      }
+    } else if (item !== null && typeof item === 'object') {
+      bytes += 2;
+      let comma = 0;
+      for (const [key, entry] of Object.entries(item)) {
+        if (entry !== undefined) {
+          bytes += comma + stringBytes(key, limit - bytes) + 1;
+          comma = 1;
+          count(entry);
+        }
+      }
+    } else {
+      bytes += String(item).length;
+    }
+    if (bytes > limit) {
+      throw invalidFrame();
+    }
+  }
+  count(value);
+  return bytes;
+}
+
 export function encodeFrame(value: unknown): Buffer {
+  measureJsonBytes(value);
   const json = JSON.stringify(value);
   const bytes = Buffer.byteLength(json);
   if (!bytes || bytes > MAX_FRAME) {
@@ -812,16 +900,42 @@ function removeStandbyEntry(executable: string, entry: StandbyEntry): void {
   }
 }
 
+const TERMINATE_FALLBACK_MS = 5000;
+// Sending a signal does not free a process slot. Count discarded workers until
+// exit, including when a foreground call arrives during idle-pool teardown.
+const retiring = new Set<Promise<number>>();
+
+function stopBackgroundWorker(proc: ChildProcess): void {
+  if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null) {
+    return;
+  }
+  const { promise, resolve } = createPromiseWithResolvers<number>();
+  retiring.add(promise);
+  const finish = (code: number | null) => {
+    retiring.delete(promise);
+    resolve(code ?? -1);
+  };
+  const timer = setTimeout(() => {
+    killChildProcess(proc);
+    finish(-1);
+  }, TERMINATE_FALLBACK_MS);
+  timer.unref();
+  proc.once('close', code => {
+    clearTimeout(timer);
+    finish(code);
+  });
+  proc.stdin?.destroy();
+  killChildProcess(proc);
+}
+
 function discardStandby(executable: string, entry: StandbyEntry): void {
+  if (!entry.alive) {
+    return;
+  }
   entry.alive = false;
   clearTimeout(entry.idleTimer);
   removeStandbyEntry(executable, entry);
-  try {
-    entry.proc.stdin?.destroy();
-  } catch {
-    // Ignore already-destroyed stream.
-  }
-  killChildProcess(entry.proc);
+  stopBackgroundWorker(entry.proc);
 }
 
 function isDarwinNestedSeatbeltFailure(
@@ -925,9 +1039,7 @@ function spawnStandby(executable: string, cacheDir: string): void {
   if (!proc.stdin || !proc.stdout || !proc.stderr) {
     // Failed spawn (e.g. EMFILE/ENFILE) leaves stdio null and proc.pid
     // undefined; mark dead without signaling PID 0.
-    entry.alive = false;
-    clearTimeout(entry.idleTimer);
-    removeStandbyEntry(executable, entry);
+    discardStandby(executable, entry);
     return;
   }
   proc.unref();
@@ -950,28 +1062,57 @@ function spawnStandby(executable: string, cacheDir: string): void {
   pool.push(entry);
 }
 
-const TERMINATE_FALLBACK_MS = 5000;
+function backgroundWorkerCount(): number {
+  return getStandbyWorkerCount() + precompileProcs.size + retiring.size;
+}
+
+function trimBackgroundWorkers(limit: number): void {
+  let excess = getStandbyWorkerCount() + precompileProcs.size - limit;
+  for (const [executable, pool] of standbyPools) {
+    while (excess > 0 && pool.length > 0) {
+      const entry = pool.at(-1);
+      if (entry) {
+        discardStandby(executable, entry);
+      }
+      excess -= 1;
+    }
+  }
+  for (const proc of precompileProcs) {
+    if (excess <= 0) {
+      break;
+    }
+    precompileProcs.delete(proc);
+    stopBackgroundWorker(proc);
+    excess -= 1;
+  }
+}
+
+onWorkerLimitChange(() => trimBackgroundWorkers(getStandbyWorkerBudget()));
+
+/** Reclaim speculative processes before denying foreground work. @internal */
+export function reclaimBackgroundWorkers(
+  limit = 0,
+): Promise<number[]> | undefined {
+  trimBackgroundWorkers(limit);
+  if (backgroundWorkerCount() > limit) {
+    return Promise.all(retiring);
+  }
+  return undefined;
+}
 
 function replenishStandby(executable: string, cacheDir: string): void {
-  const configuredLimit = getStandbyPoolLimit();
-  const limit = Math.min(configuredLimit, getStandbyWorkerBudget());
-  const pool = standbyPools.get(executable);
-  if (limit === 0 || readyCacheDirs.get(executable) !== cacheDir) {
-    if (pool) {
-      discardStandbyPool(executable);
-    }
+  if (readyCacheDirs.get(executable) !== cacheDir) {
+    discardStandbyPool(executable);
     return;
   }
-  if (pool) {
-    while (pool.length > limit) {
-      const excess = pool.pop();
-      if (excess) {
-        discardStandby(executable, excess);
-      }
-    }
-  }
-  const current = pool ? pool.length : 0;
-  for (let i = current; i < limit; i += 1) {
+  const budget = getStandbyWorkerBudget();
+  const limit = getStandbyPoolLimit();
+  trimBackgroundWorkers(Math.min(budget, limit + precompileProcs.size));
+  const remaining = Math.min(
+    limit - getStandbyWorkerCount(),
+    budget - backgroundWorkerCount(),
+  );
+  for (let i = 0; i < remaining; i += 1) {
     spawnStandby(executable, cacheDir);
   }
 }
@@ -979,7 +1120,8 @@ function replenishStandby(executable: string, cacheDir: string): void {
 function startBackgroundPrecompile(executable: string): void {
   if (
     readyCacheDirs.has(executable) ||
-    precompilingExecutables.has(executable)
+    precompilingExecutables.has(executable) ||
+    backgroundWorkerCount() >= getStandbyWorkerBudget()
   ) {
     return;
   }
@@ -1042,11 +1184,12 @@ function startBackgroundPrecompile(executable: string): void {
       return;
     }
     done = true;
-    precompileProcs.delete(proc);
+    const cancelled = !precompileProcs.delete(proc);
     precompilingExecutables.delete(executable);
-    if (!ok) {
+    if (cancelled || !ok) {
       cleanupDir(stagingDir as string);
       if (
+        !cancelled &&
         launchedWithSeatbelt &&
         isDarwinNestedSeatbeltFailure(
           code,
@@ -1094,7 +1237,11 @@ function startBackgroundPrecompile(executable: string): void {
     }
   };
 
-  proc.once('error', () => finish(false));
+  proc.on('error', () => {
+    if (!proc.pid) {
+      finish(false);
+    }
+  });
   proc.once('close', code => finish(code === 0, code));
   proc.unref();
   if (proc.stderr) {
@@ -1151,7 +1298,8 @@ export function createRuntimeWorker(): RuntimeWorker {
   // Defer spawn until all listeners, cancellation and the deadline are armed.
   // eslint-disable-next-line unicorn/prefer-event-target -- The transport implements the on/off contract used by the manager.
   const events = new EventEmitter();
-  let reader = new FrameReader();
+  let limits: FrameLimits;
+  let reader: FrameReader;
   let child: ChildProcess | undefined;
   let closed = Promise.resolve(0);
   let stopping = false;
@@ -1218,7 +1366,7 @@ export function createRuntimeWorker(): RuntimeWorker {
           closeSignal = null;
           stdoutEnded = false;
           stdoutPaused = false;
-          reader = new FrameReader();
+          reader = new FrameReader(limits);
           stderrChunks = [];
           stderrBytes = 0;
           child = undefined;
@@ -1419,14 +1567,39 @@ export function createRuntimeWorker(): RuntimeWorker {
     return proc;
   }
 
+  async function startAfterReclaim(draining: Promise<number[]>) {
+    await draining;
+    if (!stopping && lastRunFrame) {
+      try {
+        retryRef.start?.(lastRunFrame);
+      } catch {
+        launchFailure(undefined, false);
+      }
+    }
+  }
+
   function start(runFrame: Buffer) {
     lastRunFrame = runFrame;
     const executable = runnerPath();
     activeExecutable = executable;
     const cacheDir = resolveReadyCacheDir(executable);
+    // Transfer a pristine process directly into the foreground reservation.
+    // Only a fresh spawn needs to wait for a displaced warm process to close.
+    const standby = cacheDir ? claimStandby(executable) : undefined;
+    if (backgroundWorkerCount() > 0) {
+      const budget = getStandbyWorkerBudget();
+      if (standby) {
+        trimBackgroundWorkers(budget);
+      } else {
+        const draining = reclaimBackgroundWorkers(budget);
+        if (draining) {
+          startAfterReclaim(draining);
+          return;
+        }
+      }
+    }
     if (cacheDir) {
       usedCache = true;
-      const standby = claimStandby(executable);
       if (standby) {
         ({ stderrChunks } = standby);
         ({ stderrBytes } = standby);
@@ -1445,10 +1618,14 @@ export function createRuntimeWorker(): RuntimeWorker {
     // Wizer-snapshotted interpreter (~25 ms, zero compilation wait) while
     // building the persistent AOT cache in the background for subsequent calls.
     usedCache = false;
-    startBackgroundPrecompile(executable);
     const proc = spawnRunner(executable, { mode: 'interpret' });
     const { promise, resolve } = createPromiseWithResolvers<number>();
     wireProcess(proc, promise, resolve).stdin?.write(runFrame);
+    setImmediate(() => {
+      if (!stopping) {
+        startBackgroundPrecompile(executable);
+      }
+    });
   }
   retryRef.start = start;
 
@@ -1459,9 +1636,11 @@ export function createRuntimeWorker(): RuntimeWorker {
         throw invalidFrame();
       }
       if (message.type === 'run') {
-        if (child) {
+        if (child || lastRunFrame) {
           throw invalidFrame();
         }
+        limits = message.options;
+        reader = new FrameReader(limits);
         const { source, ...run } = message;
         const frame = encodeFrame({
           ...run,

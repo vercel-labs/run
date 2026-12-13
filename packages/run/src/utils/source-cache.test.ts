@@ -53,6 +53,16 @@ describe('source limits and transform cache', () => {
     expect(transformSource(source)).toBe(source);
   });
 
+  it('distinguishes lone UTF-16 code units and the replacement character in the cache', () => {
+    for (const unit of ['\uD800', '\uDFFF', '\uFFFD']) {
+      const source = `const value: string = "${unit}"; return value;`;
+      const transformed = transformSource(source);
+      expect(transformed).not.toContain(': string');
+      expect(transformed).toContain(unit);
+    }
+    expect(getTransformedSourceCacheStats().entries).toBe(3);
+  });
+
   it('does not cache transformed sources above the per-entry byte limit', () => {
     const largeSource = `const value = ${JSON.stringify('x'.repeat(70_000))}; return value.length;`;
     transformSource(largeSource);

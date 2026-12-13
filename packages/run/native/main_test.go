@@ -18,7 +18,7 @@ func request(code string) runMessage {
 	m.BridgeRequestAccounting = "attempts"
 	m.HostFunctionNamespaces = []string{"tools"}
 	m.SyncHostFunctionNamespaces = []string{"syncTools"}
-	m.WrappedSource = "globalThis.__runResult = (async()=>{" + code + "})()"
+	m.WrappedSource = jsString("globalThis.__runResult = (async()=>{" + code + "})()")
 	o := &m.Options
 	o.CPUTimeoutMs = 1000
 	o.ExecutionTimeoutMs = 15000

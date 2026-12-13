@@ -41,7 +41,7 @@ func (w *worker) invalid(label, name, payload string) string {
 func (w *worker) syncRequest(kind int, name, payload string) response {
 	w.requests++
 	w.sequence++
-	w.send("sync-request", fields{"sequence": w.sequence, "requestIndex": w.requests, "kind": kind, "name": name, "payload": payload})
+	w.send("sync-request", fields{"sequence": w.sequence, "requestIndex": w.requests, "kind": kind, "name": wireString(name), "payload": wireString(payload)})
 	m := w.receive(true)
 	w.responses++
 	return m
@@ -65,14 +65,26 @@ func (w *worker) moduleRequest(kind int, outLen uint32, args ...string) uint32 {
 	if problem := w.invalid("Synchronous bridge request", args[0], importer); problem != "" {
 		return w.throw(problem)
 	}
-	payload := string(encode(args))
+	wireArgs := make([]any, len(args))
+	for i, arg := range args {
+		wireArgs[i] = wireString(arg)
+	}
+	payload := string(encode(wireArgs))
 	if problem := w.invalid("Synchronous bridge request", args[0], payload); problem != "" {
 		return w.throw(problem)
 	}
-	if !w.syncRequestFits(kind, args[0], payload) {
+	// A valid empty import specifier belongs in the payload, not the binding name.
+	name := args[0]
+	if name == "" {
+		name = "moduleLoader.load"
+		if kind == moduleNormalize {
+			name = "moduleLoader.normalize"
+		}
+	}
+	if !w.syncRequestFits(kind, name, payload) {
 		return w.throw(fmt.Sprintf("Synchronous bridge request arguments exceed the %d byte frame limit.", maxFrame))
 	}
-	m := w.syncRequest(kind, args[0], payload)
+	m := w.syncRequest(kind, name, payload)
 	if !*m.Success {
 		if code := m.Error.Code; code != "" && code != "RUN_HOST_BRIDGE_ERROR" {
 			w.fatal = m.Error
@@ -80,7 +92,7 @@ func (w *worker) moduleRequest(kind int, outLen uint32, args ...string) uint32 {
 		}
 		return w.throw(m.Error.Message)
 	}
-	var value *string
+	var value *jsString
 	if json.Unmarshal([]byte(*m.Payload), &value) != nil || value == nil {
 		if kind == moduleLoad {
 			return w.throw("Module loader load() must return source text.")
@@ -90,7 +102,7 @@ func (w *worker) moduleRequest(kind int, outLen uint32, args ...string) uint32 {
 	if kind == moduleLoad && !w.module.Memory().WriteUint32Le(outLen, uint32(len(*value))) {
 		panic("out of bounds")
 	}
-	return uint32(w.put(*value)) // The module loader frees this buffer.
+	return uint32(w.put(string(*value))) // The module loader frees this buffer.
 }
 
 func (w *worker) resetTime(ms *int64) {
@@ -134,7 +146,7 @@ func (w *worker) hostCall(p, n, _, argc, argv uint32) uint32 {
 		w.resetTime(m.DateNowMs)
 		var value string
 		if *m.Success {
-			value = "\x01" + *m.Payload
+			value = "\x01" + string(*m.Payload)
 		} else {
 			value = "\x00" + string(encode(m.Error))
 		}
@@ -154,7 +166,7 @@ func (w *worker) hostCall(p, n, _, argc, argv uint32) uint32 {
 	w.requests++
 	id := fmt.Sprintf("%s:bridge-%d", w.InvocationID, w.requests-w.sequence)
 	w.pending[id] = deferred{w.ptr(uint32(out)), w.ptr(uint32(out + 4))}
-	w.send("host-function-request", fields{"hostFunctionName": name, "inputJson": input, "requestId": id, "requestIndex": w.requests})
+	w.send("host-function-request", fields{"hostFunctionName": wireString(name), "inputJson": wireString(input), "requestId": id, "requestIndex": w.requests})
 	return uint32(promise)
 }
 
@@ -169,7 +181,7 @@ func (w *worker) settle(m response) {
 	defer w.drop(d.reject)
 	w.resetTime(m.DateNowMs)
 	if *m.Success {
-		value := w.str(*m.ValueJSON)
+		value := w.str(string(*m.ValueJSON))
 		defer w.drop(value)
 		w.drop(w.checked(w.invoke(d.resolve, value), false))
 	} else {

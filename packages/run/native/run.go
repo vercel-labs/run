@@ -111,9 +111,9 @@ func (w *worker) run() (value string, problem *failure) {
 	defer w.stopGuestAccounting(false)
 	var promise uint64
 	if w.SourceType == "module" {
-		promise = w.checked(w.eval(w.WrappedSource, "<entry>", 1), true)
+		promise = w.checked(w.eval(string(w.WrappedSource), "<entry>", 1), true)
 	} else {
-		w.drop(w.checked(w.eval(w.WrappedSource, "run.js", 0), true))
+		w.drop(w.checked(w.eval(string(w.WrappedSource), "run.js", 0), true))
 		promise = w.checked(w.get(w.global, "__runResult"), true)
 	}
 	result := w.await(promise)
@@ -259,5 +259,5 @@ func (w *worker) console(callback string, argc, argv uint32) {
 		w.consoleBudget = 0
 		return
 	}
-	w.send("console", fields{"stream": stream, "line": outLine})
+	w.send("console", fields{"stream": stream, "line": wireString(outLine)})
 }

@@ -222,6 +222,32 @@ describe('manager protocol state machine', () => {
     await expectCleanRun();
   });
 
+  it.each([
+    { line: 'é\n', stream: 'stdout', type: 'console' },
+    {
+      kind: 1,
+      name: 'tools.echo',
+      payload: '[[]]',
+      requestIndex: 1,
+      sequence: 1,
+      type: 'sync-request',
+    },
+  ])('checks configured $type limits before dispatch', async message => {
+    setRuntimeWorkerFactoryForTest(() =>
+      createProtocolWorker(invocationId => [{ ...message, invocationId }]),
+    );
+    await expect(
+      run({
+        limits: { maxConsoleOutputBytes: 2, maxHostFunctionArgumentsBytes: 3 },
+        source: 'return 1;',
+      }),
+    ).rejects.toMatchObject({
+      code: 'RUN_PROTOCOL_ERROR',
+      message: `Invalid ${message.type} worker protocol message.`,
+    });
+    await expectCleanRun();
+  });
+
   it('rejects host function traffic after a terminal result without dispatch', async () => {
     const hostFunction = vi.fn(() => 'effect');
     setRuntimeWorkerFactoryForTest(() =>

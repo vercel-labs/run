@@ -1,8 +1,24 @@
 import { Buffer } from 'node:buffer';
 import { RunProtocolError } from '../errors.js';
-import type { SerializableError } from '../types.js';
+import type { NormalizedRunOptions, SerializableError } from '../types.js';
 import type { MainToWorkerMessage, WorkerToMainMessage } from './protocol.js';
-import { MAX_SYNC_BRIDGE_BUFFER_BYTES } from './sync-bridge-protocol.js';
+import {
+  MAX_SYNC_BRIDGE_BUFFER_BYTES,
+  SyncBridgeRequestKind,
+} from './sync-bridge-protocol.js';
+
+type WorkerMessageLimits = Pick<
+  NormalizedRunOptions,
+  'maxConsoleOutputBytes' | 'maxHostFunctionInputBytes'
+>;
+
+const isBoundedText = (
+  value: unknown,
+  maxBytes = MAX_SYNC_BRIDGE_BUFFER_BYTES,
+): value is string =>
+  typeof value === 'string' &&
+  value.length > 0 &&
+  Buffer.byteLength(value) <= Math.min(maxBytes, MAX_SYNC_BRIDGE_BUFFER_BYTES);
 
 const invalidMessage = (kind: string): RunProtocolError =>
   new RunProtocolError(`Invalid ${kind} worker protocol message.`);
@@ -134,7 +150,10 @@ const assertBridgeIdle = (value: Record<string, unknown>): void => {
   }
 };
 
-const assertHostFunctionRequest = (value: Record<string, unknown>): void => {
+const assertHostFunctionRequest = (
+  value: Record<string, unknown>,
+  maxInputBytes?: number,
+): void => {
   assertExactKeys(value, [
     'hostFunctionName',
     'inputJson',
@@ -148,11 +167,8 @@ const assertHostFunctionRequest = (value: Record<string, unknown>): void => {
     !isIdentifier(value.requestId) ||
     !Number.isSafeInteger(value.requestIndex) ||
     (value.requestIndex as number) <= 0 ||
-    typeof value.hostFunctionName !== 'string' ||
-    value.hostFunctionName.length === 0 ||
-    Buffer.byteLength(value.hostFunctionName) > 1024 ||
-    typeof value.inputJson !== 'string' ||
-    value.inputJson.length === 0
+    !isBoundedText(value.hostFunctionName, 1024) ||
+    !isBoundedText(value.inputJson, maxInputBytes)
   ) {
     throw invalidMessage('host-function-request');
   }
@@ -284,7 +300,10 @@ export const assertMainToWorkerMessage: AssertMainToWorkerMessage = value => {
   throw invalidMessage('main-to-worker');
 };
 
-function assertSyncRequest(value: Record<string, unknown>): void {
+function assertSyncRequest(
+  value: Record<string, unknown>,
+  maxInputBytes?: number,
+): void {
   assertExactKeys(value, [
     'type',
     'invocationId',
@@ -300,13 +319,11 @@ function assertSyncRequest(value: Record<string, unknown>): void {
     !value.sequence ||
     !isTimestamp(value.requestIndex) ||
     !value.requestIndex ||
-    (value.kind !== 1 && value.kind !== 2 && value.kind !== 3) ||
-    typeof value.name !== 'string' ||
-    (value.kind === 1 && value.name.length === 0) ||
-    Buffer.byteLength(value.name) > 1024 ||
-    typeof value.payload !== 'string' ||
-    !value.payload ||
-    Buffer.byteLength(value.payload) > MAX_SYNC_BRIDGE_BUFFER_BYTES
+    (value.kind !== SyncBridgeRequestKind.HostFunction &&
+      value.kind !== SyncBridgeRequestKind.ModuleNormalize &&
+      value.kind !== SyncBridgeRequestKind.ModuleLoad) ||
+    !isBoundedText(value.payload, maxInputBytes) ||
+    !isBoundedText(value.name, 1024)
   ) {
     throw invalidMessage('sync-request');
   }
@@ -314,14 +331,18 @@ function assertSyncRequest(value: Record<string, unknown>): void {
 
 type AssertWorkerToMainMessage = (
   value: unknown,
+  limits?: WorkerMessageLimits,
 ) => asserts value is WorkerToMainMessage;
 
-export const assertWorkerToMainMessage: AssertWorkerToMainMessage = value => {
+export const assertWorkerToMainMessage: AssertWorkerToMainMessage = (
+  value,
+  limits,
+) => {
   if (!isRecord(value) || typeof value.type !== 'string') {
     throw invalidMessage('worker-to-main');
   }
   if (value.type === 'sync-request') {
-    assertSyncRequest(value);
+    assertSyncRequest(value, limits?.maxHostFunctionInputBytes);
     return;
   }
   if (value.type === 'console') {
@@ -329,8 +350,7 @@ export const assertWorkerToMainMessage: AssertWorkerToMainMessage = value => {
     if (
       !isIdentifier(value.invocationId) ||
       (value.stream !== 'stdout' && value.stream !== 'stderr') ||
-      typeof value.line !== 'string' ||
-      Buffer.byteLength(value.line) > MAX_SYNC_BRIDGE_BUFFER_BYTES ||
+      !isBoundedText(value.line, limits?.maxConsoleOutputBytes) ||
       !value.line.endsWith('\n') ||
       /\p{Cc}/u.test(value.line.slice(0, -1).replaceAll('\t', ''))
     ) {
@@ -339,7 +359,7 @@ export const assertWorkerToMainMessage: AssertWorkerToMainMessage = value => {
     return;
   }
   if (value.type === 'host-function-request') {
-    assertHostFunctionRequest(value);
+    assertHostFunctionRequest(value, limits?.maxHostFunctionInputBytes);
     return;
   }
   if (value.type === 'bridge-idle') {
