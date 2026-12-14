@@ -1,5 +1,17 @@
 # run
 
+## 3.0.0
+
+### Major Changes
+
+- 0a8d1fd: Replace pooled JavaScript workers with one standalone QuickJS Wasm process per invocation. Linux now requires Bubblewrap and user namespaces. Windows and macOS use direct child processes without a Linux jail. Ship the platform executable alongside bundled code. Startup counts toward wall time; IPC frames are capped at 64 MiB.
+
+### Patch Changes
+
+- 812daf5: Validate worker messages per invocation and scope host function interrupts to the call that raised them, including during nested `run()` calls.
+
+  Set `requireContinuationContext` on `createRunner()` to require a non-empty context on every run. For single-use signed continuations, pass `createSignedContinuationCodec()` a `consumeNonce` callback that atomically records each nonce. This mode also requires a non-empty context.
+
 ## 2.1.14
 
 ### Patch Changes
