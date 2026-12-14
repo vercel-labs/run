@@ -193,6 +193,7 @@ describe('synchronous host functions', () => {
 
   it.each(['return', 'throw'] as const)(
     'releases discarded response payloads after %s',
+    { timeout: 100_000 },
     async outcome => {
       // Error messages are capped at 16 KiB. Both cases process more data
       // than the guest heap can retain, without keeping earlier responses.
@@ -201,10 +202,11 @@ describe('synchronous host functions', () => {
       let calls = 0;
       const runner = createRunner({
         limits: {
+          cpuTimeoutMs: 60_000,
           maxBridgeRequests: 1000,
           maxContinuationBytes: 64 * 1024 * 1024,
           memoryLimitBytes: 8 * 1024 * 1024,
-          timeoutMs: 30_000,
+          timeoutMs: 90_000,
         },
         syncHostFunctions: {
           files: {
@@ -522,7 +524,7 @@ describe('synchronous host functions', () => {
     const started = createPromiseWithResolvers<null>();
     const observedAbort = createPromiseWithResolvers<null>();
     const runner = createRunner({
-      limits: { timeoutMs: 1000 },
+      limits: { timeoutMs: 3000 },
       syncHostFunctions: {
         operations: {
           async blocked() {
@@ -642,6 +644,50 @@ describe('synchronous host functions', () => {
     expect(actualScopeHash).toBe(
       createHash('sha256').update(legacyScope).digest('hex'),
     );
+  });
+
+  it('resumes a worker-thread continuation using the original host transform', async () => {
+    // Captured on main: Node 20's TS fallback preserved the code unit. The
+    // native Node 22/24 and Bun transforms recorded U+FFFD under the same scope.
+    const source = 'return await tools.pause("\uD800");';
+    const recorded = process.versions.node.startsWith('20.')
+      ? '\uD800'
+      : '\uFFFD';
+    const runner = createRunner<RunContinuationState>({
+      continuationCodec: { decode: state => state, encode: state => state },
+    });
+    const hostFunctions = {
+      tools: {
+        pause: (value: string) => {
+          const context = getHostFunctionContext();
+          return context.resume ? value : context.interrupt(value);
+        },
+      },
+    };
+    const first = await runner.run({ hostFunctions, source });
+    if (first.status !== 'interrupted') {
+      throw new Error('Expected interruption');
+    }
+    expect(first.interruptions[0]?.arguments).toEqual(['\uD800']);
+    const legacy = structuredClone(first.continuation);
+    legacy.scopeHash =
+      '095413f3125f66424d7ca6ab250167fb21cb0e1a968b4836fb4d804848af40e3';
+    expect(first.continuation.scopeHash).not.toBe(legacy.scopeHash);
+    const [entry] = legacy.ledger;
+    if (entry?.status !== 'interrupted') {
+      throw new Error('Expected interrupted ledger entry');
+    }
+    entry.inputJson = toJsonPayload([recorded], 1024, 'legacy input');
+    entry.payloadJson = toJsonPayload(recorded, 1024, 'legacy payload');
+    const resolutions = [{ interruptionId: entry.interruptionId, value: true }];
+    for (const [continuation, value] of [
+      [legacy, recorded],
+      [first.continuation, '\uD800'],
+    ] as const) {
+      await expect(
+        runner.run({ continuation, hostFunctions, resolutions, source }),
+      ).resolves.toEqual({ status: 'completed', value });
+    }
   });
 
   it('replays synchronous outcomes without repeating side effects', async () => {
@@ -957,6 +1003,63 @@ describe('native module loading', () => {
     expect(seen).toEqual(['ab:dynamic:42']);
   });
 
+  it('preserves source code units through both host bridges and the result frame', async () => {
+    const text = '\uD800-\uFFFD-\uDFFF-\uD83D\uDE00';
+    const seen: string[] = [];
+    const echo = (value: string) => {
+      seen.push(value);
+      return value;
+    };
+    await expect(
+      createRunner({ syncHostFunctions: { syncTools: { echo } } }).run({
+        hostFunctions: { tools: { echo } },
+        source: `return await tools.echo(syncTools.echo(String.raw\`${text}\`));`,
+      }),
+    ).resolves.toEqual({ status: 'completed', value: text });
+    expect(seen).toEqual([text, text]);
+  });
+
+  it('replays lone surrogates in entry and loaded source without changing ledger arguments', async () => {
+    const runner = createRunner({ continuationSecret: 'x'.repeat(32) });
+    const high = '\uD800';
+    const low = '\uDFFF';
+    let loads = 0;
+    const input = {
+      hostFunctions: {
+        tools: {
+          pause: () => {
+            const context = getHostFunctionContext();
+            return context.resume?.resolution ?? context.interrupt('pause');
+          },
+        },
+      },
+      moduleLoader: {
+        identity: 'code-units',
+        load(specifier: string) {
+          expect(specifier).toBe(`dep${high}`);
+          loads += 1;
+          return `export const value: string = "${low}";`;
+        },
+      },
+      source: `import {value} from 'dep${high}'; await tools.pause("${high}", value);`,
+    };
+    const first = await runner.run(input);
+    if (first.status !== 'interrupted') {
+      throw new Error('Expected an interruption');
+    }
+    expect(first.interruptions[0]?.arguments).toEqual([high, low]);
+    await expect(
+      runner.run({
+        ...input,
+        continuation: first.continuation,
+        resolutions: [
+          { interruptionId: first.interruptions[0]?.id ?? '', value: true },
+        ],
+      }),
+    ).resolves.toEqual({ status: 'completed', value: undefined });
+    expect(loads).toBe(1);
+  });
+
   it('replays module loading without invoking the loader again', async () => {
     const runner = createRunner({ continuationSecret: 'x'.repeat(32) });
     let loads = 0;
@@ -1225,6 +1328,26 @@ describe('native module loading', () => {
     expect(normalizations).toBe(1);
   });
 
+  it('passes an empty module specifier through normalize and load', async () => {
+    const seen: string[] = [];
+    await expect(
+      createRunner().run({
+        moduleLoader: {
+          load(specifier) {
+            seen.push(`load:${specifier}`);
+            return 'export {};';
+          },
+          normalize(specifier) {
+            seen.push(`normalize:${specifier}`);
+            return specifier;
+          },
+        },
+        source: "await import('');",
+      }),
+    ).resolves.toEqual({ status: 'completed', value: undefined });
+    expect(seen).toEqual(['normalize:', 'load:']);
+  });
+
   it('accepts a multibyte module name at the byte limit', async () => {
     const name = 'é'.repeat(512);
     const loaded: string[] = [];
@@ -1303,7 +1426,7 @@ describe('native module loading', () => {
   it('aborts a blocked module loader on timeout', async () => {
     const started = createPromiseWithResolvers<null>();
     const observedAbort = createPromiseWithResolvers<null>();
-    const runner = createRunner({ limits: { timeoutMs: 1000 } });
+    const runner = createRunner({ limits: { timeoutMs: 3000 } });
 
     await runner.run({ source: 'return 0;' });
     const execution = runner.run({

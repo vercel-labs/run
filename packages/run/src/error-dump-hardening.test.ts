@@ -1,47 +1,29 @@
 import { Buffer } from 'node:buffer';
-import { Worker } from 'node:worker_threads';
+import { createRuntimeWorker } from './runtime/process-worker.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createRunner, run } from './index.js';
 import { setRuntimeWorkerFactoryForTest } from './runtime/manager.js';
-import { INLINE_RUN_WORKER_SOURCE } from './runtime/worker-source.js';
+import { MAX_SERIALIZED_ERROR_BYTES } from './errors.js';
 
-function watchHostArrayGrowth(): () => number {
-  const trips = new Int32Array(
-    new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
-  );
-  // Exercise the actual worker and QuickJS dump, but stop a vulnerable host
-  // array after 65,536 entries instead of allocating billions of elements.
-  // This is test instrumentation, not the runtime's protection mechanism.
-  const source = `
-    import { workerData as dumpTestData } from 'node:worker_threads';
-    {
-      const trips = new Int32Array(dumpTestData);
-      const push = Array.prototype.push;
-      Array.prototype.push = function(...items) {
-        if (this.length + items.length > 65_536) {
-          Atomics.add(trips, 0, 1);
-          throw new Error('Test watchdog: unbounded host array growth during error dump');
-        }
-        return Reflect.apply(push, this, items);
-      };
-    }
-    ${INLINE_RUN_WORKER_SOURCE}
-  `;
-  setRuntimeWorkerFactoryForTest(() =>
-    (globalThis as { Bun?: unknown }).Bun === undefined
-      ? new Worker(
-          new URL(
-            `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`,
-          ),
-          { execArgv: [], workerData: trips.buffer },
-        )
-      : new Worker(source, {
-          eval: true,
-          execArgv: [],
-          workerData: trips.buffer,
-        }),
-  );
-  return () => Atomics.load(trips, 0);
+// Observe the actual native process boundary before manager deserialization.
+function watchErrorFrames(): () => number {
+  let trips = 0;
+  setRuntimeWorkerFactoryForTest(() => {
+    const worker = createRuntimeWorker();
+    worker.on('message', value => {
+      const message = value as { type: string; error?: unknown };
+      if (
+        message.type === 'result' &&
+        message.error !== undefined &&
+        Buffer.byteLength(JSON.stringify(message.error)) >
+          MAX_SERIALIZED_ERROR_BYTES
+      ) {
+        trips += 1;
+      }
+    });
+    return worker;
+  });
+  return () => trips;
 }
 
 describe('guest error dump resource limits (VULN-17877)', () => {
@@ -88,7 +70,7 @@ describe('guest error dump resource limits (VULN-17877)', () => {
       "throw Object.assign(new Error('guest failure'), { details: { payload: a } });",
     ],
   ])('bounds host allocations for %s', async (_name, statement) => {
-    const watchdogTrips = watchHostArrayGrowth();
+    const watchdogTrips = watchErrorFrames();
     const resultError = await run({
       limits: {
         memoryLimitBytes: 8 * 1024 * 1024,
@@ -105,7 +87,7 @@ describe('guest error dump resource limits (VULN-17877)', () => {
   });
 
   it('bounds host allocations for a sparse array thrown by a module', async () => {
-    const watchdogTrips = watchHostArrayGrowth();
+    const watchdogTrips = watchErrorFrames();
     await expect(
       run({
         limits: { memoryLimitBytes: 8 * 1024 * 1024, timeoutMs: 5000 },
@@ -117,7 +99,7 @@ describe('guest error dump resource limits (VULN-17877)', () => {
   });
 
   it('preserves ordinary guest errors and their small details', async () => {
-    const watchdogTrips = watchHostArrayGrowth();
+    const watchdogTrips = watchErrorFrames();
     await expect(
       run({
         source: `
@@ -429,7 +411,7 @@ describe('guest error dump resource limits (VULN-17877)', () => {
   );
 
   it('does not trip the watchdog for a sparse array kept inside the guest', async () => {
-    const watchdogTrips = watchHostArrayGrowth();
+    const watchdogTrips = watchErrorFrames();
     await expect(
       run({
         limits: { memoryLimitBytes: 8 * 1024 * 1024 },

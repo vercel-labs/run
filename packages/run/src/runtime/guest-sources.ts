@@ -299,10 +299,10 @@ const HARDENING_SOURCE = `
 `;
 
 const DETERMINISTIC_APIS_SOURCE = `
-var __runResetDateNow = (function(config) {
+var __runDeterminismHandles = (function() {
   var OriginalDate = Date;
-  var dateNowMs = __runOriginalNumber(config && config.dateNowMs);
-  if (!__runOriginalNumber.isFinite(dateNowMs)) dateNowMs = 0;
+  var OriginalBigInt = BigInt;
+  var dateNowMs = 0;
 
   function resetDateNow(value) {
     var next = __runOriginalNumber(value);
@@ -354,17 +354,23 @@ var __runResetDateNow = (function(config) {
     configurable: false,
   });
 
-  var randomSeed = String(config && config.randomSeed || '');
   var mask64 = (1n << 64n) - 1n;
+  var randomState0 = 0x243f6a8885a308d3n;
+  var randomState1 = 0x13198a2e03707344n;
 
-  function readSeedPart(offset, fallback) {
+  function readSeedPart(randomSeed, offset, fallback) {
     var part = randomSeed.slice(offset, offset + 16);
-    return /^[0-9a-fA-F]{16}$/.test(part) ? BigInt('0x' + part) : fallback;
+    return /^[0-9a-fA-F]{16}$/.test(part) ? OriginalBigInt('0x' + part) : fallback;
   }
 
-  var randomState0 = readSeedPart(0, 0x243f6a8885a308d3n);
-  var randomState1 = readSeedPart(16, 0x13198a2e03707344n);
-  if ((randomState0 | randomState1) === 0n) randomState1 = 0x9e3779b97f4a7c15n;
+  function seedDeterminism(config) {
+    dateNowMs = __runOriginalNumber(config && config.dateNowMs);
+    if (!__runOriginalNumber.isFinite(dateNowMs)) dateNowMs = 0;
+    var randomSeed = __runOriginalString(config && config.randomSeed || '');
+    randomState0 = readSeedPart(randomSeed, 0, 0x243f6a8885a308d3n);
+    randomState1 = readSeedPart(randomSeed, 16, 0x13198a2e03707344n);
+    if ((randomState0 | randomState1) === 0n) randomState1 = 0x9e3779b97f4a7c15n;
+  }
 
   function nextRandom64() {
     var s1 = randomState0;
@@ -382,8 +388,12 @@ var __runResetDateNow = (function(config) {
     writable: false,
     configurable: false,
   });
-  return resetDateNow;
-})(__runDeterminism);
+  return {
+    resetDateNow: resetDateNow,
+    seedDeterminism: seedDeterminism,
+  };
+})();
+var __runResetDateNow = __runDeterminismHandles.resetDateNow;
 `;
 
 const BRIDGE_TRACKING_SOURCE = `
@@ -697,17 +707,18 @@ const __runTrustedErrorHandles = (function() {
 })();
 `;
 
-export const buildGuestRuntimeSetupSource = (
-  hostFunctionNamespaces: string[],
-  syncHostFunctionNamespaces: string[] = [],
-): string => {
-  const namespacesJson = JSON.stringify(hostFunctionNamespaces);
-  const syncNamespacesJson = JSON.stringify(syncHostFunctionNamespaces);
-  return `
-(function(__runInvokeHostFunction, __runInvokeSyncHostFunction, __runDeterminism) {
-const __runHostFunctionNamespaces = ${namespacesJson};
-const __runSyncHostFunctionNamespaces = ${syncNamespacesJson};
+const CONSOLE_FORMATTER_SOURCE = `
+(value, maxChars) => {
+  let rendered;
+  try { rendered = typeof value === 'string' ? value : JSON.stringify(value); } catch {}
+  return String(rendered === undefined ? value : rendered).slice(0, maxChars)
+    .replace(/[\\u0000-\\u001f\\u007f-\\u009f]/gu, c => c === '\\t' ? '\\t' : '\\\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+}
+`;
+
+const ORIGINAL_INTRINSICS_SOURCE = `
 const __runOriginalError = Error;
+const __runOriginalJSON = JSON;
 const __runOriginalMath = Math;
 const __runOriginalNumber = Number;
 const __runOriginalObject = Object;
@@ -733,7 +744,21 @@ function __runSafeErrorMessage(error) {
   }
   return 'Serialization failed.';
 }
+`;
+
+export const buildGuestRuntimeSetupSource = (
+  hostFunctionNamespaces: string[],
+  syncHostFunctionNamespaces: string[] = [],
+): string => {
+  const namespacesJson = JSON.stringify(hostFunctionNamespaces);
+  const syncNamespacesJson = JSON.stringify(syncHostFunctionNamespaces);
+  return `
+(function(__runInvokeHostFunction, __runInvokeSyncHostFunction, __runDeterminism) {
+const __runHostFunctionNamespaces = ${namespacesJson};
+const __runSyncHostFunctionNamespaces = ${syncNamespacesJson};
+${ORIGINAL_INTRINSICS_SOURCE}
 ${DETERMINISTIC_APIS_SOURCE}
+__runDeterminismHandles.seedDeterminism(__runDeterminism);
 ${BASE64_SOURCE}
 ${GUEST_SERDE_SOURCE}
 ${HARDENING_SOURCE}
@@ -751,6 +776,48 @@ return Object.freeze({
 })
 `;
 };
+
+export const buildGuestSnapshotSetupSource = (): string => `
+(function() {
+${ORIGINAL_INTRINSICS_SOURCE}
+${DETERMINISTIC_APIS_SOURCE}
+${BASE64_SOURCE}
+${GUEST_SERDE_SOURCE}
+${HARDENING_SOURCE}
+${BRIDGE_TRACKING_SOURCE}
+${SERIALIZATION_GUARD_SOURCE}
+${TRUSTED_ERROR_SOURCE}
+const __runFormatConsole = (${CONSOLE_FORMATTER_SOURCE});
+const __runSerializeError = (${SERIALIZE_ERROR_SOURCE});
+__runOriginalObject.defineProperty(globalThis, '__runSnapshotConfigure', {
+  configurable: true,
+  enumerable: false,
+  writable: false,
+  value: function(
+    __runInvokeHostFunction,
+    __runInvokeSyncHostFunction,
+    __runDeterminism,
+    __runHostNamespacesJson,
+    __runSyncNamespacesJson
+  ) {
+    delete globalThis.__runSnapshotConfigure;
+    __runDeterminismHandles.seedDeterminism(__runDeterminism);
+    const __runHostFunctionNamespaces = __runOriginalJSON.parse(__runHostNamespacesJson);
+    const __runSyncHostFunctionNamespaces = __runOriginalJSON.parse(__runSyncNamespacesJson);
+    ${HOST_FUNCTIONS_PROXY_SOURCE}
+    ${SYNC_HOST_FUNCTIONS_PROXY_SOURCE}
+    return __runOriginalObject.freeze({
+      formatConsole: __runFormatConsole,
+      getTrustedErrorCode: __runTrustedErrorHandles.getCode,
+      registerTrustedError: __runTrustedErrorHandles.register,
+      resetDateNow: __runResetDateNow,
+      serializeError: __runSerializeError,
+      serializeJsonPayload: __runSerializeJsonPayloadHandle
+    });
+  }
+});
+})();
+`;
 
 export const wrapUserCode = (js: string): string => `
 globalThis.__runResult = (async () => {

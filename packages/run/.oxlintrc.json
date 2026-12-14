@@ -7,7 +7,7 @@
   },
   "overrides": [
     {
-      "files": ["src/runtime/manager.ts", "src/runtime/worker.ts"],
+      "files": ["src/runtime/manager.ts"],
       "rules": {
         "func-style": "off",
         "no-use-before-define": "off"

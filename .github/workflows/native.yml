@@ -1,0 +1,107 @@
+name: Native runtime
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Go
+        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6
+        with:
+          go-version: '1.25'
+          cache-dependency-path: packages/run/native/go.sum
+
+      - name: Install dependencies
+        if: runner.os != 'Linux'
+        run: pnpm install --filter run-workspace --filter run... --frozen-lockfile
+
+      - name: Install dependencies and pinned test runtimes
+        if: runner.os == 'Linux'
+        run: pnpm install --filter run-workspace --filter run... --filter './tools/*' --frozen-lockfile
+
+      - name: Install Bubblewrap
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+
+      - name: Static analysis and type-check
+        run: |
+          pnpm --filter run lint:banned
+          pnpm --filter run check:native
+          pnpm --filter run type-check
+
+      - name: Format and lint check (ultracite)
+        if: runner.os != 'Windows'
+        run: pnpm --filter run check
+
+      - name: Build and verify all native targets
+        run: |
+          pnpm --filter run verify:dependencies
+          pnpm --filter run build
+          pnpm --filter run verify:native
+
+      - name: Lint Go runtime (golangci-lint)
+        if: runner.os == 'Linux'
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.16.0
+          working-directory: packages/run/native
+          args: --disable=errcheck
+
+      - name: Vulnerability check (govulncheck)
+        if: runner.os == 'Linux'
+        working-directory: packages/run/native
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+
+      - name: Test Go runtime
+        working-directory: packages/run/native
+        env:
+          CGO_ENABLED: '0'
+        run: go test -mod=readonly ./...
+
+      - name: Test Go runtime (race)
+        if: runner.os != 'Windows'
+        working-directory: packages/run/native
+        env:
+          CGO_ENABLED: '1'
+        run: go test -mod=readonly -race ./...
+
+      - name: Run source and package tests
+        if: runner.os != 'Linux'
+        run: pnpm --filter run test:ci
+
+      # Use the verified build above and run every runtime with real Bubblewrap.
+      - name: Run source and package tests on Node.js 20, 22, 24 and Bun
+        if: runner.os == 'Linux'
+        run: pnpm test:matrix --only --force --continue
+
+      - name: Verify installed tarball and bundled app
+        if: runner.os == 'Linux'
+        working-directory: packages/run
+        run: node scripts/verify-package.mjs

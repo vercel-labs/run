@@ -4,18 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import { INLINE_RUN_WORKER_SOURCE } from './worker-source.js';
 
 const execFileAsync = promisify(execFile);
 
 describe('bundled runtime', () => {
-  it('embeds QuickJS and contains no runtime package resolution', () => {
-    expect(INLINE_RUN_WORKER_SOURCE).toContain('__RUN_QUICKJS_WASM_BASE64__');
-    expect(INLINE_RUN_WORKER_SOURCE).not.toMatch(/\brequire\(|\bimport\(/u);
-    expect(INLINE_RUN_WORKER_SOURCE).not.toContain('quickjs-emscripten"');
-    expect(INLINE_RUN_WORKER_SOURCE).not.toContain('node_modules/.pnpm');
-  });
-
   it('runs from a copied dist directory without node_modules', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'run-package-'));
     try {
@@ -43,7 +35,8 @@ describe('bundled runtime', () => {
       const { stdout } = await execFileAsync(process.execPath, [script]);
       expect(stdout).toBe('{"status":"completed","value":42}');
     } finally {
-      await rm(directory, { force: true, recursive: true });
+      // Windows can keep the copied executable locked briefly after the host exits.
+      await rm(directory, { force: true, maxRetries: 8, recursive: true });
     }
   });
 
@@ -54,7 +47,7 @@ describe('bundled runtime', () => {
         '-e',
         `
         import.meta.resolve('run');
-        for (const specifier of ['run/worker', 'run/quickjs-wasm', 'run/runtime/worker-source']) {
+        for (const specifier of ['run/worker', 'run/quickjs-wasm', 'run/runtime/worker-source', 'run/dist/bin/run-linux-x64']) {
           let resolved = false;
           try {
             import.meta.resolve(specifier);
@@ -67,8 +60,7 @@ describe('bundled runtime', () => {
     ).resolves.toBeDefined();
   });
 
-  it('runs the inline worker without a filesystem WASM path', async () => {
-    expect(INLINE_RUN_WORKER_SOURCE).not.toContain('readFileSync');
+  it('runs the native executable without a separate WASM file', async () => {
     await expect(
       execFileAsync(process.execPath, [
         '-e',

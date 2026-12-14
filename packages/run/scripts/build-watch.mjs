@@ -31,9 +31,15 @@ const build = async () => {
 };
 
 await build();
-watch(join(packageRoot, 'src'), { recursive: true }, () => {
+const rebuild = () => {
   clearTimeout(debounce);
   debounce = setTimeout(async () => {
     await build();
   }, 75);
+};
+watch(join(packageRoot, 'src'), { recursive: true }, rebuild);
+watch(join(packageRoot, 'native'), { recursive: true }, (_, file) => {
+  if (!file || file.endsWith('.go') || file === 'go.mod' || file === 'go.sum') {
+    rebuild();
+  }
 });

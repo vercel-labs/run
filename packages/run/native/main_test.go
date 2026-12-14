@@ -1,0 +1,332 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"io"
+	"strings"
+	"testing"
+	"time"
+)
+
+func request(code string) runMessage {
+	var m runMessage
+	m.Type = "run"
+	m.InvocationID = "test"
+	m.SourceType = "function-body"
+	m.BridgeRequestAccounting = "attempts"
+	m.HostFunctionNamespaces = []string{"tools"}
+	m.SyncHostFunctionNamespaces = []string{"syncTools"}
+	m.WrappedSource = jsString("globalThis.__runResult = (async()=>{" + code + "})()")
+	o := &m.Options
+	o.CPUTimeoutMs = 1000
+	o.ExecutionTimeoutMs = 15000
+	o.TimeoutMs = 15000
+	o.MaxBridgeRequests = 4
+	o.MaxHostFunctionInputBytes = 1024
+	o.MaxConsoleOutputBytes = 32
+	o.MaxResultBytes = 4096
+	o.MemoryLimitBytes = 16 << 20
+	o.MaxStackSizeBytes = 512 << 10
+	return m
+}
+
+type session struct {
+	t      *testing.T
+	stdin  *io.PipeWriter
+	stdout *io.PipeReader
+}
+
+func startWithConfig(t *testing.T, m runMessage, cfg serveConfig) session {
+	t.Helper()
+	r, in := io.Pipe()
+	out, w := io.Pipe()
+	s := session{t, in, out}
+	t.Cleanup(func() { in.Close(); out.Close() })
+	go func() { w.CloseWithError(serve(r, w, cfg)) }()
+	s.send(m)
+	s.expect("started", nil)
+	return s
+}
+
+func start(t *testing.T, m runMessage) session {
+	return startWithConfig(t, m, serveConfig{})
+}
+
+func (s session) send(m any) {
+	s.t.Helper()
+	if f, ok := m.(fields); ok {
+		f["invocationId"] = "test"
+	}
+	b := encode(m)
+	if err := binary.Write(s.stdin, binary.BigEndian, uint32(len(b))); err != nil {
+		s.t.Fatal(err)
+	}
+	if _, err := s.stdin.Write(b); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+func (s session) expect(kind string, values fields) fields {
+	s.t.Helper()
+	var got fields
+	if err := frame(s.stdout, &got); err != nil {
+		s.t.Fatal(err)
+	}
+	if got["type"] != kind || got["invocationId"] != "test" {
+		s.t.Fatalf("want %s, got %v", kind, got)
+	}
+	for key, want := range values {
+		if !bytes.Equal(encode(got[key]), encode(want)) {
+			s.t.Fatalf("want %s=%v, got %v", key, want, got)
+		}
+	}
+	if kind == "result" {
+		s.expect("ready", nil)
+	}
+	return got
+}
+
+func (s session) failure(code string) {
+	s.t.Helper()
+	m := s.expect("result", fields{"success": false})
+	if m["error"].(map[string]any)["code"] != code {
+		s.t.Fatalf("want %s, got %v", code, m)
+	}
+}
+
+func TestInterleavedResponses(t *testing.T) {
+	s := start(t, request(`const a=tools.a(),b=tools.b();const pa=Promise.resolve(a),pb=Promise.resolve(b);await Promise.resolve();await Promise.resolve();const c=syncTools.c();return [await pa,await pb,c,Date.now()]`))
+	s.expect("host-function-request", fields{"requestIndex": 1, "requestId": "test:bridge-1", "hostFunctionName": "tools.a"})
+	s.expect("host-function-request", fields{"requestIndex": 2, "requestId": "test:bridge-2", "hostFunctionName": "tools.b"})
+	s.expect("sync-request", fields{"requestIndex": 3, "sequence": 1, "kind": 1, "name": "syncTools.c"})
+	s.send(fields{"type": "bridge-response", "requestId": "test:bridge-2", "dateNowMs": 2, "success": true, "valueJson": `["B"]`})
+	s.send(fields{"type": "sync-response", "sequence": 1, "success": true, "dateNowMs": 1, "payload": `["C"]`})
+	s.expect("bridge-idle", fields{"requestCount": 3, "responseCount": 1})
+	s.expect("bridge-idle", fields{"requestCount": 3, "responseCount": 2})
+	s.send(fields{"type": "bridge-response", "requestId": "test:bridge-1", "dateNowMs": 3, "success": true, "valueJson": `["A"]`})
+	s.expect("result", fields{"success": true, "valueJson": `[[1,2,3,4],"A","B","C",3]`})
+}
+
+func TestModuleAndConsole(t *testing.T) {
+	m := request("")
+	m.SourceType = "module"
+	m.ModuleLoader = true
+	m.WrappedSource = `import {x} from 'test'; console.log(x);console.error('too long')`
+	m.Options.MaxConsoleOutputBytes = 4
+	s := start(t, m)
+	s.expect("sync-request", fields{"sequence": 1, "kind": 2, "payload": `["test","<entry>"]`})
+	s.send(fields{"type": "sync-response", "sequence": 1, "success": true, "payload": `"test.js"`})
+	s.expect("sync-request", fields{"sequence": 2, "kind": 3, "name": "test.js"})
+	s.send(fields{"type": "sync-response", "sequence": 2, "success": true, "payload": `"export const x='hi'"`})
+	s.expect("console", fields{"stream": "stdout", "line": "hi\n"})
+	s.expect("result", fields{"success": true})
+}
+
+func TestBudgets(t *testing.T) {
+	m := request(`await tools.a();console.log('resumed');while(true){}`)
+	m.Options.CPUTimeoutMs = 100
+	s := start(t, m)
+	s.expect("host-function-request", nil)
+	s.expect("bridge-idle", nil)
+	time.Sleep(150 * time.Millisecond)
+	s.send(fields{"type": "bridge-response", "requestId": "test:bridge-1", "success": true, "valueJson": "[0]", "dateNowMs": 0})
+	s.expect("console", fields{"line": "resumed\n"})
+	s.failure("RUN_CPU_TIMEOUT")
+
+	m = request(`for(let i=0;i<2;i++)try{syncTools.a('xxxxx')}catch{};return 1`)
+	m.Options.MaxBridgeRequests = 1
+	m.Options.MaxHostFunctionInputBytes = 4
+	start(t, m).failure("RUN_BRIDGE_LIMIT")
+
+	m = request(`return 'é'`)
+	m.Options.MaxResultBytes = 5
+	start(t, m).failure("RUN_SERIALIZATION_ERROR")
+}
+
+func TestGuestAndTrustedErrors(t *testing.T) {
+	start(t, request(`throw Object.assign(new Error('test'),{code:'RUN_TIMEOUT'})`)).failure("RUN_USER_SOURCE_ERROR")
+	s := start(t, request(`return await tools.a()`))
+	s.expect("host-function-request", nil)
+	s.expect("bridge-idle", nil)
+	s.send(fields{"type": "bridge-response", "requestId": "test:bridge-1", "success": false, "error": fields{"name": "Error", "message": "bad", "code": "RUN_HOST_FUNCTION_ERROR"}, "dateNowMs": 2})
+	s.failure("RUN_HOST_FUNCTION_ERROR")
+}
+
+func TestCancel(t *testing.T) {
+	s := start(t, request(`try{await tools.a()}finally{console.error('not expected')}`))
+	s.expect("host-function-request", nil)
+	s.expect("bridge-idle", nil)
+	s.send(fields{"type": "cancel"})
+	s.failure("RUN_ABORTED")
+}
+
+func TestUnknownRequestIDIsProtocolError(t *testing.T) {
+	s := start(t, request(`return await tools.a()`))
+	s.expect("host-function-request", nil)
+	s.expect("bridge-idle", nil)
+	s.send(fields{"type": "bridge-response", "requestId": "test:bridge-999", "success": true, "valueJson": "[0]", "dateNowMs": 0})
+	s.failure("RUN_PROTOCOL_ERROR")
+}
+
+func TestPrecompileAndCachedRun(t *testing.T) {
+	cacheDir := t.TempDir()
+	if err := precompile(cacheDir); err != nil {
+		t.Fatalf("precompile failed: %v", err)
+	}
+	// 1. Default 64 MiB limit exercises the prewarmed (*active = w) fast path
+	// including host callbacks and cancellation.
+	mDefault := request(`const x = await tools.a(); return x + 2`)
+	mDefault.Options.MemoryLimitBytes = defaultMemoryLimitBytes
+	s := startWithConfig(t, mDefault, serveConfig{cacheDir: cacheDir})
+	s.expect("host-function-request", fields{"hostFunctionName": "tools.a"})
+	s.expect("bridge-idle", nil)
+	s.send(fields{"type": "bridge-response", "requestId": "test:bridge-1", "success": true, "valueJson": "[40]", "dateNowMs": 1})
+	s.expect("result", fields{"success": true, "valueJson": `[42]`})
+
+	mCancel := request(`await tools.a()`)
+	mCancel.Options.MemoryLimitBytes = defaultMemoryLimitBytes
+	sc := startWithConfig(t, mCancel, serveConfig{cacheDir: cacheDir})
+	sc.expect("host-function-request", nil)
+	sc.expect("bridge-idle", nil)
+	sc.send(fields{"type": "cancel"})
+	sc.failure("RUN_ABORTED")
+
+	// 2. Non-default 16 MiB limit exercises re-instantiation from the in-memory
+	// compilation cache.
+	mCustom := request(`return 40 + 2`)
+	mCustom.Options.MemoryLimitBytes = 16 << 20
+	startWithConfig(t, mCustom, serveConfig{cacheDir: cacheDir}).expect("result", fields{"success": true, "valueJson": `[42]`})
+}
+
+func TestSlowStdoutWriteDoesNotTriggerCPUTimeout(t *testing.T) {
+	m := request(`console.log('a'.repeat(50)); return 1`)
+	m.Options.CPUTimeoutMs = 150
+	m.Options.MaxConsoleOutputBytes = 1024
+	r, in := io.Pipe()
+	out, w := io.Pipe()
+	s := session{t, in, out}
+	t.Cleanup(func() { in.Close(); out.Close() })
+	go func() { w.CloseWithError(serve(r, w, serveConfig{})) }()
+	s.send(m)
+	s.expect("started", nil)
+	// Delay reading stdout longer than CPUTimeoutMs so console write blocks on
+	// the unbuffered pipe. Guest CPU accounting must pause during pipe backpressure.
+	time.Sleep(250 * time.Millisecond)
+	s.expect("console", nil)
+	s.expect("result", fields{"success": true, "valueJson": `[1]`})
+}
+
+func TestMalformedFrames(t *testing.T) {
+	for _, b := range [][]byte{{0, 0, 0, 0}, {4, 0, 0, 1}, {0, 0, 0, 1, 255}, {0, 0, 0, 2, '{'}} {
+		if frame(bytes.NewReader(b), new(fields)) == nil {
+			t.Fatalf("accepted %v", b)
+		}
+	}
+}
+
+func TestParentEOFWhileBusy(t *testing.T) {
+	// EOF must be observable even behind an unconsumed response, without
+	// waiting for the guest to yield or for the CPU timer to fire.
+	m := request(`const p = tools.a(); p.then(() => {}); await Promise.resolve(); while(true){}`)
+	m.Options.CPUTimeoutMs = 10000
+	s := start(t, m)
+	s.expect("host-function-request", nil)
+	s.send(fields{"type": "bridge-response", "requestId": "test:bridge-1", "success": true, "valueJson": "[0]", "dateNowMs": 0})
+	before := time.Now()
+	if err := s.stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s.failure("RUN_ABORTED")
+	if time.Since(before) > 2*time.Second {
+		t.Fatal("worker did not stop promptly on EOF")
+	}
+}
+
+func TestParentEOFDuringSyncWait(t *testing.T) {
+	s := start(t, request(`syncTools.a()`))
+	s.expect("sync-request", nil)
+	if err := s.stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s.failure("RUN_ABORTED")
+}
+
+func TestQueuedResponseBudget(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	w := worker{runMessage: request(""), ctx: ctx, wake: make(chan struct{}, 1), pending: map[string]deferred{"a": {}, "b": {}, "c": {}}, sequence: 1}
+	// Account at the exact limit without allocating a 64 MiB fixture.
+	for _, id := range []string{"a", "b"} {
+		if err := w.enqueue(response{Type: "bridge-response", RequestID: id, wireBytes: maxFrame / 2}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.enqueue(response{Type: "sync-response", Sequence: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := w.dequeue(true); !ok || w.queuedBytes != maxFrame {
+		t.Fatal("sync reply changed the async byte budget")
+	}
+	var wire bytes.Buffer
+	sender := worker{runMessage: request(""), out: &wire}
+	sender.send("bridge-response", fields{"requestId": "c", "success": true, "valueJson": "[0]", "dateNowMs": 1})
+	w.readResponses(&wire, cancel)
+	if problem := w.limit(); problem == nil || problem.Code != "RUN_BRIDGE_LIMIT" {
+		t.Fatalf("expected typed queue failure, got %v", problem)
+	}
+	if m, ok := w.dequeue(false); !ok || m.RequestID != "a" || w.queuedBytes != maxFrame/2 {
+		t.Fatal("dequeue did not release the first response budget")
+	}
+}
+
+func TestOversizedEncodedResult(t *testing.T) {
+	var out bytes.Buffer
+	w := worker{runMessage: request(""), out: &out}
+	// U+2028 takes three bytes in a JSON string but six once escaped for the
+	// outer Go JSON frame. The raw result alone fits the transport budget.
+	value := `"` + strings.Repeat("\u2028", maxFrame/6+1) + `"`
+	w.send("result", fields{"success": true, "valueJson": value})
+	var got fields
+	if err := frame(&out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["success"] != false || got["error"].(map[string]any)["code"] != "RUN_SERIALIZATION_ERROR" {
+		t.Fatal("expected typed oversized result failure")
+	}
+	// Verify resultFits matches actual Go encoding/json frame length for \b, \f,
+	// and low control characters (\x01).
+	for _, sample := range []string{
+		strings.Repeat("\b", maxFrame/2),
+		strings.Repeat("\f", maxFrame/2),
+		strings.Repeat("\x01", maxFrame/6+1),
+	} {
+		actualFits := len(encode(fields{"type": "result", "invocationId": w.InvocationID, "success": true, "valueJson": sample})) <= maxFrame
+		if gotFits := w.resultFits(sample); gotFits != actualFits {
+			t.Fatalf("resultFits=%v disagreed with actual encode<=maxFrame (%v)", gotFits, actualFits)
+		}
+	}
+}
+
+func TestDeadlineExceededBoundary(t *testing.T) {
+	// Use a future deadline so now.After(deadline) is false and only the
+	// explicit DeadlineExceeded cause check triggers RUN_TIMEOUT.
+	base, stop := context.WithTimeout(context.Background(), time.Minute)
+	defer stop()
+	ctx, cancel := context.WithCancelCause(base)
+	cancel(context.DeadlineExceeded)
+	w := worker{runMessage: request(""), ctx: ctx}
+	problem := w.limit()
+	if problem == nil || problem.Code != "RUN_TIMEOUT" {
+		t.Fatalf("expected RUN_TIMEOUT on DeadlineExceeded cause, got %v", problem)
+	}
+}
+
+func TestModuleNameBeforePayloadLimit(t *testing.T) {
+	m := request(`try {await import('\u0001'.repeat(70000))} catch(e) {return e.message}`)
+	m.ModuleLoader = true
+	m.Options.MaxHostFunctionInputBytes = 16
+	s := start(t, m)
+	s.expect("result", fields{"success": true, "valueJson": `["Synchronous bridge request name exceeds 1024 bytes."]`})
+}

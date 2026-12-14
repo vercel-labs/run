@@ -2,6 +2,7 @@ import os from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   getMaxWorkers,
+  getStandbyWorkerBudget,
   markWorkerMemoryStarted,
   releaseWorkerMemory,
   reserveWorkerMemory,
@@ -18,6 +19,62 @@ describe('max workers', () => {
     setMaxWorkers(7);
     expect(getMaxWorkers({ memoryLimitBytes: 1 })).toBe(7);
   });
+
+  it('keeps active slots and invocation headroom out of the warming budget', () => {
+    vi.spyOn(process, 'availableMemory').mockReturnValue(1024 ** 3);
+    setMaxWorkers(1);
+    expect(getStandbyWorkerBudget()).toBe(0);
+    setMaxWorkers(3);
+    const holder = reserveWorkerMemory(64 * 1024 * 1024, 0, 1);
+    if (typeof holder !== 'object') {
+      throw new TypeError('Expected holder admission.');
+    }
+    try {
+      expect(getStandbyWorkerBudget()).toBe(1);
+      markWorkerMemoryStarted(holder);
+      const foreground = reserveWorkerMemory(64 * 1024 * 1024);
+      if (typeof foreground !== 'object') {
+        throw new TypeError('Expected foreground admission.');
+      }
+      try {
+        expect(getStandbyWorkerBudget()).toBe(0);
+      } finally {
+        releaseWorkerMemory(foreground);
+      }
+      expect(getStandbyWorkerBudget()).toBe(1);
+    } finally {
+      releaseWorkerMemory(holder);
+    }
+    expect(getStandbyWorkerBudget()).toBe(2);
+  });
+
+  it.each([undefined, 8])(
+    'never grants warming a memory floor with cap %s',
+    cap => {
+      const mib = 1024 * 1024;
+      const available = vi.spyOn(process, 'availableMemory').mockReturnValue(0);
+      setMaxWorkers(cap);
+      expect(getStandbyWorkerBudget()).toBe(0);
+      // Two 80 MiB reservations (one headroom) plus one 112 MiB warmer.
+      available.mockReturnValue(272 * mib);
+      const holder = reserveWorkerMemory(16 * mib, 16 * mib, 1);
+      if (typeof holder !== 'object') {
+        throw new TypeError('Expected holder admission.');
+      }
+      try {
+        expect(getStandbyWorkerBudget()).toBe(1);
+        available.mockReturnValue(272 * mib - 1);
+        expect(getStandbyWorkerBudget()).toBe(0);
+        markWorkerMemoryStarted(holder);
+        available.mockReturnValue(192 * mib);
+        expect(getStandbyWorkerBudget()).toBe(1);
+        available.mockReturnValue(0);
+        expect(getStandbyWorkerBudget()).toBe(0);
+      } finally {
+        releaseWorkerMemory(holder);
+      }
+    },
+  );
 
   it('admits at least one worker and caps the memory heuristic at 32', () => {
     const workerBytes = 64 * 1024 * 1024;

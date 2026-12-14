@@ -1,4 +1,3 @@
-import type { Worker } from 'node:worker_threads';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getHostFunctionContext } from '../host-function-context.js';
 import { createRunner, run } from '../run.js';
@@ -8,12 +7,11 @@ import {
   setRuntimeWorkerFactoryForTest,
 } from './manager.js';
 
+type RuntimeTransport = ReturnType<
+  NonNullable<Parameters<typeof setRuntimeWorkerFactoryForTest>[0]>
+>;
 type WorkerListener = (value: unknown) => void;
 type WorkerEmit = (event: string, value: unknown) => void;
-
-function ThrowingSharedArrayBuffer(): never {
-  throw new RangeError('allocation failed');
-}
 
 const createWorkerDouble = ({
   postMessage,
@@ -21,7 +19,7 @@ const createWorkerDouble = ({
 }: {
   postMessage: (value: unknown, emit: WorkerEmit) => void;
   terminate?: (emit: WorkerEmit) => void;
-}): Worker => {
+}): RuntimeTransport => {
   const listeners = new Map<string, Set<WorkerListener>>();
   const emit: WorkerEmit = (event, value) => {
     for (const listener of listeners.get(event) ?? []) {
@@ -68,12 +66,12 @@ const createWorkerDouble = ({
       return this;
     },
   };
-  return worker as unknown as Worker;
+  return worker as unknown as RuntimeTransport;
 };
 
 const createProtocolWorker = (
   messages: (invocationId: string) => Record<string, unknown>[],
-): Worker =>
+): RuntimeTransport =>
   createWorkerDouble({
     postMessage: (value, emit) => {
       const message = value as { type?: string; invocationId?: string };
@@ -93,7 +91,7 @@ const createProtocolWorker = (
 const createTerminalWorker = (
   event: 'error' | 'exit',
   argument: Error | number,
-): Worker =>
+): RuntimeTransport =>
   createWorkerDouble({
     postMessage: (_value, emit) => {
       queueMicrotask(() => emit(event, argument));
@@ -116,62 +114,44 @@ const expectCleanRun = async (): Promise<void> => {
 describe('manager protocol state machine', () => {
   afterEach(() => {
     setRuntimeWorkerFactoryForTest(undefined);
-    vi.unstubAllGlobals();
   });
 
-  it('omits the synchronous bridge for ordinary runs', async () => {
-    let receivedSyncBridge: unknown = 'not-received';
+  it('sends ordinary and synchronous invocations without a shared buffer', async () => {
+    const messages: unknown[] = [];
     setRuntimeWorkerFactoryForTest(() =>
       createWorkerDouble({
         postMessage: (value, emit) => {
-          const message = value as {
-            invocationId?: string;
-            syncBridge?: unknown;
-            type?: string;
+          const { invocationId, type } = value as {
+            invocationId: string;
+            type: string;
           };
-          if (message.type !== 'run' || message.invocationId === undefined) {
+          if (type !== 'run') {
             return;
           }
-          receivedSyncBridge = message.syncBridge;
+          messages.push(value);
           queueMicrotask(() => {
             emit('message', {
-              invocationId: message.invocationId,
+              invocationId,
               success: true,
               type: 'result',
               valueJson: '[1]',
             });
-            emit('message', {
-              invocationId: message.invocationId,
-              type: 'ready',
-            });
+            emit('message', { invocationId, type: 'ready' });
           });
         },
       }),
     );
-
-    await expect(run({ source: 'return 1;' })).resolves.toEqual({
-      status: 'completed',
-      value: 1,
-    });
-    expect(receivedSyncBridge).toBeUndefined();
-  });
-
-  it('allocates the synchronous bridge before acquiring a worker', async () => {
-    const workerFactory = vi.fn(() =>
-      createProtocolWorker(invocationId => [
-        { invocationId, success: true, type: 'result', valueJson: '[1]' },
-        { invocationId, type: 'ready' },
-      ]),
-    );
-    setRuntimeWorkerFactoryForTest(workerFactory);
-    vi.stubGlobal('SharedArrayBuffer', ThrowingSharedArrayBuffer);
-
-    await expect(
-      createRunner({
-        syncHostFunctions: { values: { read: () => 1 } },
-      }).run({ source: 'return values.read();' }),
-    ).rejects.toThrow('allocation failed');
-    expect(workerFactory).not.toHaveBeenCalled();
+    await run({ source: 'return 1;' });
+    await createRunner({
+      syncHostFunctions: { values: { read: () => 1 } },
+    }).run({ source: 'return values.read();' });
+    expect(messages).toMatchObject([
+      { syncHostFunctionNamespaces: [] },
+      { syncHostFunctionNamespaces: ['values'] },
+    ]);
+    for (const message of messages) {
+      expect(message).not.toHaveProperty('syncBridge');
+    }
   });
 
   it.each([
@@ -238,6 +218,32 @@ describe('manager protocol state machine', () => {
     await expect(run({ source: 'return 1;' })).rejects.toMatchObject({
       code: 'RUN_PROTOCOL_ERROR',
       message: expect.stringMatching(message),
+    });
+    await expectCleanRun();
+  });
+
+  it.each([
+    { line: 'é\n', stream: 'stdout', type: 'console' },
+    {
+      kind: 1,
+      name: 'tools.echo',
+      payload: '[[]]',
+      requestIndex: 1,
+      sequence: 1,
+      type: 'sync-request',
+    },
+  ])('checks configured $type limits before dispatch', async message => {
+    setRuntimeWorkerFactoryForTest(() =>
+      createProtocolWorker(invocationId => [{ ...message, invocationId }]),
+    );
+    await expect(
+      run({
+        limits: { maxConsoleOutputBytes: 2, maxHostFunctionArgumentsBytes: 3 },
+        source: 'return 1;',
+      }),
+    ).rejects.toMatchObject({
+      code: 'RUN_PROTOCOL_ERROR',
+      message: `Invalid ${message.type} worker protocol message.`,
     });
     await expectCleanRun();
   });
@@ -464,9 +470,10 @@ describe('manager protocol state machine', () => {
     });
   });
 
-  it('discards a pooled worker that reports an error while idle', async () => {
+  it('terminates each transport and ignores errors after settlement', async () => {
     let emitWorker: WorkerEmit | undefined;
-    setRuntimeWorkerFactoryForTest(() =>
+    const terminate = vi.fn((emit: WorkerEmit) => emit('exit', 0));
+    const factory = vi.fn(() =>
       createWorkerDouble({
         postMessage: (value, emit) => {
           emitWorker = emit;
@@ -485,19 +492,23 @@ describe('manager protocol state machine', () => {
             emit('message', { invocationId, type: 'ready' });
           });
         },
-        terminate: emit => emit('exit', 0),
+        terminate,
       }),
     );
-
-    await expect(run({ source: 'return 1;' })).resolves.toEqual({
-      status: 'completed',
-      value: 1,
-    });
-    const pooledWorkers = getRuntimeDiagnostics().idleWorkers;
-    expect(pooledWorkers).toBeGreaterThan(0);
-
-    emitWorker?.('error', new Error('idle worker crashed'));
-
-    expect(getRuntimeDiagnostics().idleWorkers).toBe(pooledWorkers - 1);
+    setRuntimeWorkerFactoryForTest(factory);
+    for (const count of [1, 2]) {
+      await expect(run({ source: 'return 1;' })).resolves.toEqual({
+        status: 'completed',
+        value: 1,
+      });
+      emitWorker?.('error', new Error('late transport failure'));
+      expect(factory).toHaveBeenCalledTimes(count);
+      expect(terminate).toHaveBeenCalledTimes(count);
+      expect(getRuntimeDiagnostics()).toMatchObject({
+        activeInvocations: 0,
+        idleWorkers: 0,
+        terminatingWorkers: 0,
+      });
+    }
   });
 });

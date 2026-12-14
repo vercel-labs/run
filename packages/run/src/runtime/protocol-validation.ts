@@ -1,7 +1,24 @@
 import { Buffer } from 'node:buffer';
 import { RunProtocolError } from '../errors.js';
-import type { SerializableError } from '../types.js';
+import type { NormalizedRunOptions, SerializableError } from '../types.js';
 import type { MainToWorkerMessage, WorkerToMainMessage } from './protocol.js';
+import {
+  MAX_SYNC_BRIDGE_BUFFER_BYTES,
+  SyncBridgeRequestKind,
+} from './sync-bridge-protocol.js';
+
+type WorkerMessageLimits = Pick<
+  NormalizedRunOptions,
+  'maxConsoleOutputBytes' | 'maxHostFunctionInputBytes'
+>;
+
+const isBoundedText = (
+  value: unknown,
+  maxBytes = MAX_SYNC_BRIDGE_BUFFER_BYTES,
+): value is string =>
+  typeof value === 'string' &&
+  value.length > 0 &&
+  Buffer.byteLength(value) <= Math.min(maxBytes, MAX_SYNC_BRIDGE_BUFFER_BYTES);
 
 const invalidMessage = (kind: string): RunProtocolError =>
   new RunProtocolError(`Invalid ${kind} worker protocol message.`);
@@ -133,7 +150,10 @@ const assertBridgeIdle = (value: Record<string, unknown>): void => {
   }
 };
 
-const assertHostFunctionRequest = (value: Record<string, unknown>): void => {
+const assertHostFunctionRequest = (
+  value: Record<string, unknown>,
+  maxInputBytes?: number,
+): void => {
   assertExactKeys(value, [
     'hostFunctionName',
     'inputJson',
@@ -147,11 +167,8 @@ const assertHostFunctionRequest = (value: Record<string, unknown>): void => {
     !isIdentifier(value.requestId) ||
     !Number.isSafeInteger(value.requestIndex) ||
     (value.requestIndex as number) <= 0 ||
-    typeof value.hostFunctionName !== 'string' ||
-    value.hostFunctionName.length === 0 ||
-    Buffer.byteLength(value.hostFunctionName) > 1024 ||
-    typeof value.inputJson !== 'string' ||
-    value.inputJson.length === 0
+    !isBoundedText(value.hostFunctionName, 1024) ||
+    !isBoundedText(value.inputJson, maxInputBytes)
   ) {
     throw invalidMessage('host-function-request');
   }
@@ -198,15 +215,36 @@ type AssertMainToWorkerMessage = (
   value: unknown,
 ) => asserts value is MainToWorkerMessage;
 
-const hasValidBridgeConfiguration = (value: Record<string, unknown>): boolean =>
-  (value.bridgeRequestAccounting === 'attempts' ||
-    value.bridgeRequestAccounting === 'admitted') &&
-  (value.syncBridge === undefined ||
-    value.syncBridge instanceof SharedArrayBuffer) &&
-  (!value.moduleLoader || value.syncBridge !== undefined) &&
-  (!Array.isArray(value.syncHostFunctionNamespaces) ||
-    value.syncHostFunctionNamespaces.length === 0 ||
-    value.syncBridge !== undefined);
+function assertSyncResponse(value: Record<string, unknown>): void {
+  assertExactKeys(value, [
+    'type',
+    'invocationId',
+    'sequence',
+    'success',
+    value.success === true ? 'payload' : 'error',
+    ...(value.dateNowMs === undefined ? [] : ['dateNowMs']),
+  ]);
+  if (
+    !isIdentifier(value.invocationId) ||
+    !isTimestamp(value.sequence) ||
+    !value.sequence ||
+    (value.dateNowMs !== undefined && !isTimestamp(value.dateNowMs)) ||
+    typeof value.success !== 'boolean' ||
+    (value.success
+      ? typeof value.payload !== 'string' || !value.payload
+      : !isSerializableError(value.error))
+  ) {
+    throw invalidMessage('sync-response');
+  }
+}
+
+function validNamespaces(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.every(isIdentifier) &&
+    new Set(value).size === value.length
+  );
+}
 
 const hasValidSourceType = (value: unknown): boolean =>
   value === 'function-body' || value === 'module';
@@ -225,29 +263,27 @@ export const assertMainToWorkerMessage: AssertMainToWorkerMessage = value => {
       'options',
       'source',
       'sourceType',
-      'syncBridge',
       'syncHostFunctionNamespaces',
       'type',
     ]);
     if (
       !isIdentifier(value.invocationId) ||
       typeof value.source !== 'string' ||
-      !Array.isArray(value.hostFunctionNamespaces) ||
-      value.hostFunctionNamespaces.some(item => !isIdentifier(item)) ||
-      new Set(value.hostFunctionNamespaces).size !==
-        value.hostFunctionNamespaces.length ||
-      !Array.isArray(value.syncHostFunctionNamespaces) ||
-      value.syncHostFunctionNamespaces.some(item => !isIdentifier(item)) ||
-      new Set(value.syncHostFunctionNamespaces).size !==
-        value.syncHostFunctionNamespaces.length ||
+      !validNamespaces(value.hostFunctionNamespaces) ||
+      !validNamespaces(value.syncHostFunctionNamespaces) ||
       typeof value.moduleLoader !== 'boolean' ||
       !hasValidSourceType(value.sourceType) ||
-      !hasValidBridgeConfiguration(value) ||
+      (value.bridgeRequestAccounting !== 'attempts' &&
+        value.bridgeRequestAccounting !== 'admitted') ||
       !isDeterminism(value.determinism) ||
       !isRunOptions(value.options)
     ) {
       throw invalidMessage('run');
     }
+    return;
+  }
+  if (value.type === 'sync-response') {
+    assertSyncResponse(value);
     return;
   }
   if (value.type === 'bridge-response') {
@@ -264,16 +300,66 @@ export const assertMainToWorkerMessage: AssertMainToWorkerMessage = value => {
   throw invalidMessage('main-to-worker');
 };
 
+function assertSyncRequest(
+  value: Record<string, unknown>,
+  maxInputBytes?: number,
+): void {
+  assertExactKeys(value, [
+    'type',
+    'invocationId',
+    'sequence',
+    'requestIndex',
+    'kind',
+    'name',
+    'payload',
+  ]);
+  if (
+    !isIdentifier(value.invocationId) ||
+    !isTimestamp(value.sequence) ||
+    !value.sequence ||
+    !isTimestamp(value.requestIndex) ||
+    !value.requestIndex ||
+    (value.kind !== SyncBridgeRequestKind.HostFunction &&
+      value.kind !== SyncBridgeRequestKind.ModuleNormalize &&
+      value.kind !== SyncBridgeRequestKind.ModuleLoad) ||
+    !isBoundedText(value.payload, maxInputBytes) ||
+    !isBoundedText(value.name, 1024)
+  ) {
+    throw invalidMessage('sync-request');
+  }
+}
+
 type AssertWorkerToMainMessage = (
   value: unknown,
+  limits?: WorkerMessageLimits,
 ) => asserts value is WorkerToMainMessage;
 
-export const assertWorkerToMainMessage: AssertWorkerToMainMessage = value => {
+export const assertWorkerToMainMessage: AssertWorkerToMainMessage = (
+  value,
+  limits,
+) => {
   if (!isRecord(value) || typeof value.type !== 'string') {
     throw invalidMessage('worker-to-main');
   }
+  if (value.type === 'sync-request') {
+    assertSyncRequest(value, limits?.maxHostFunctionInputBytes);
+    return;
+  }
+  if (value.type === 'console') {
+    assertExactKeys(value, ['type', 'invocationId', 'line', 'stream']);
+    if (
+      !isIdentifier(value.invocationId) ||
+      (value.stream !== 'stdout' && value.stream !== 'stderr') ||
+      !isBoundedText(value.line, limits?.maxConsoleOutputBytes) ||
+      !value.line.endsWith('\n') ||
+      /\p{Cc}/u.test(value.line.slice(0, -1).replaceAll('\t', ''))
+    ) {
+      throw invalidMessage('console');
+    }
+    return;
+  }
   if (value.type === 'host-function-request') {
-    assertHostFunctionRequest(value);
+    assertHostFunctionRequest(value, limits?.maxHostFunctionInputBytes);
     return;
   }
   if (value.type === 'bridge-idle') {

@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
 import {
   assertMainToWorkerMessage,
@@ -30,7 +31,6 @@ const createRunMessage = (invocationId: string) => ({
   options: WORKER_OPTIONS,
   source: 'return await tools.echo({ value: 1 });',
   sourceType: 'function-body',
-  syncBridge: undefined,
   syncHostFunctionNamespaces: [],
   type: 'run',
 });
@@ -44,14 +44,14 @@ const requireEntry = <T>(values: readonly T[], index: number): T => {
 };
 
 describe('worker protocol hardening', () => {
-  it('accepts an omitted bridge only when synchronous features are disabled', () => {
+  it('rejects duplicate synchronous namespaces without using shared memory', () => {
     expect(() =>
       assertMainToWorkerMessage(createRunMessage('run-a')),
     ).not.toThrow();
     expect(() =>
       assertMainToWorkerMessage({
         ...createRunMessage('run-b'),
-        syncHostFunctionNamespaces: ['fs'],
+        syncHostFunctionNamespaces: ['fs', 'fs'],
       }),
     ).toThrowError(expect.objectContaining({ code: 'RUN_PROTOCOL_ERROR' }));
   });
@@ -121,10 +121,87 @@ describe('worker protocol hardening', () => {
       success: false,
       type: 'result',
     },
+    {
+      invocationId: 'run-1',
+      kind: 1,
+      name: '',
+      payload: '[[]]',
+      requestIndex: 1,
+      sequence: 1,
+      type: 'sync-request',
+    },
   ])('rejects malformed worker-to-main messages %#', value => {
     expect(() => assertWorkerToMainMessage(value)).toThrowError(
       expect.objectContaining({ code: 'RUN_PROTOCOL_ERROR' }),
     );
+  });
+
+  const syncRequest = {
+    invocationId: 'run-1',
+    kind: 1,
+    name: 'tools.echo',
+    payload: '[[1],"é"]',
+    requestIndex: 1,
+    sequence: 1,
+    type: 'sync-request',
+  };
+
+  it.each([
+    syncRequest,
+    { ...syncRequest, kind: 2, name: 'é', payload: '["é","<entry>"]' },
+    { ...syncRequest, kind: 3, name: 'é', payload: '["é"]' },
+    {
+      hostFunctionName: syncRequest.name,
+      inputJson: syncRequest.payload,
+      invocationId: 'run-1',
+      requestId: 'request-1',
+      requestIndex: 1,
+      type: 'host-function-request',
+    },
+  ])('bounds UTF-8 argument bytes for $type %#', message => {
+    const payload = 'payload' in message ? message.payload : message.inputJson;
+    const bytes = Buffer.byteLength(payload);
+    const check = (maxHostFunctionInputBytes: number) =>
+      assertWorkerToMainMessage(message, {
+        ...WORKER_OPTIONS,
+        maxHostFunctionInputBytes,
+      });
+    expect(() => check(bytes)).not.toThrow();
+    expect(() => check(bytes - 1)).toThrowError(
+      expect.objectContaining({ code: 'RUN_PROTOCOL_ERROR' }),
+    );
+  });
+
+  it.each(['stdout', 'stderr'])(
+    'counts the newline in the %s UTF-8 byte limit',
+    stream => {
+      const message = {
+        invocationId: 'run-1',
+        line: 'é\n',
+        stream,
+        type: 'console',
+      };
+      const check = (maxConsoleOutputBytes: number) =>
+        assertWorkerToMainMessage(message, {
+          ...WORKER_OPTIONS,
+          maxConsoleOutputBytes,
+        });
+      expect(() => check(3)).not.toThrow();
+      expect(() => check(2)).toThrowError(
+        expect.objectContaining({ code: 'RUN_PROTOCOL_ERROR' }),
+      );
+    },
+  );
+
+  it.each([1, 2, 3])('rejects an empty sync binding name for kind %i', kind => {
+    expect(() =>
+      assertWorkerToMainMessage({
+        ...syncRequest,
+        kind,
+        name: '',
+        payload: '[""]',
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'RUN_PROTOCOL_ERROR' }));
   });
 
   it('fails closed for 10,000 generated malformed protocol values', () => {
@@ -186,6 +263,25 @@ describe('worker protocol hardening', () => {
     };
     const validMessages = [
       { direction: 'main', value: createRunMessage('run-a') },
+      {
+        direction: 'main',
+        value: {
+          invocationId: 'run-a',
+          payload: '[42]',
+          sequence: 1,
+          success: true,
+          type: 'sync-response',
+        },
+      },
+      {
+        direction: 'worker',
+        value: {
+          invocationId: 'run-a',
+          line: 'ok\n',
+          stream: 'stdout',
+          type: 'console',
+        },
+      },
       { direction: 'main', value: { invocationId: 'run-a', type: 'cancel' } },
       {
         direction: 'main',

@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import {
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -8,10 +9,11 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { build } from 'esbuild';
+import { targets } from './native-targets.mjs';
 
 const execFileAsync = promisify(execFile);
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -20,6 +22,17 @@ const commandEnvironment = {
   ...process.env,
   npm_config_cache: join(directory, 'npm-cache'),
 };
+
+const runVerification = (entry, cwd) =>
+  execFileAsync(process.execPath, [entry], {
+    cwd,
+    env: {
+      ...commandEnvironment,
+      NODE_NO_WARNINGS: '1',
+      RUN_CONTINUATION_SECRET: 'run-package-verification-secret-key',
+    },
+    timeout: 30_000,
+  });
 
 try {
   const { stdout } = await execFileAsync(
@@ -40,7 +53,7 @@ try {
     throw new Error(`npm pack did not return a JSON manifest:\n${stdout}`);
   }
   const [packed] = JSON.parse(stdout.slice(jsonStart));
-  if (packed.size > 650_000 || packed.unpackedSize > 2_100_000) {
+  if (packed.size > 20_000_000 || packed.unpackedSize > 42_000_000) {
     throw new Error(
       `Package size budget exceeded: ${packed.size} packed, ${packed.unpackedSize} unpacked.`,
     );
@@ -60,7 +73,7 @@ try {
     'THIRD_PARTY_NOTICES.md',
     'dist/index.d.ts',
     'dist/index.js',
-    'dist/runtime/worker-source.js',
+    'dist/runtime/guest-serde-source.js',
     'package.json',
   ]) {
     if (!paths.includes(required)) {
@@ -76,6 +89,12 @@ try {
       path.endsWith('.tsbuildinfo')
     ) {
       throw new Error(`Unexpected tarball entry: ${path}.`);
+    }
+  }
+
+  for (const entry of packed.files) {
+    if (entry.path.startsWith('dist/bin/') && entry.mode !== 0o755) {
+      throw new Error(`Missing executable permissions on ${entry.path}.`);
     }
   }
 
@@ -123,14 +142,7 @@ try {
   `;
   const npmEntry = join(npmProject, 'verify.mjs');
   await writeFile(npmEntry, verificationSource);
-  await execFileAsync(process.execPath, [npmEntry], {
-    cwd: npmProject,
-    env: {
-      ...commandEnvironment,
-      NODE_NO_WARNINGS: '1',
-      RUN_CONTINUATION_SECRET: 'run-package-verification-secret-key',
-    },
-  });
+  await runVerification(npmEntry, npmProject);
 
   const bundlePath = join(npmProject, 'verify-bundled.mjs');
   await build({
@@ -142,14 +154,27 @@ try {
     sourcemap: false,
     target: 'node22',
   });
-  await execFileAsync(process.execPath, [bundlePath], {
-    cwd: npmProject,
-    env: {
-      ...commandEnvironment,
-      NODE_NO_WARNINGS: '1',
-      RUN_CONTINUATION_SECRET: 'run-package-verification-secret-key',
-    },
-  });
+  await runVerification(bundlePath, npmProject);
+
+  // A deployment can ship just the bundled entry and its platform binary,
+  // without an npm installation or a separate Wasm file.
+  const standalone = join(directory, 'standalone');
+  const standaloneEntry = join(standalone, 'app/verify.mjs');
+  const target = targets.find(
+    ({ platform, arch }) =>
+      platform === process.platform && arch === process.arch,
+  );
+  if (!target) {
+    throw new Error(`No native build for ${process.platform}-${process.arch}.`);
+  }
+  await mkdir(join(standalone, 'app'), { recursive: true });
+  await mkdir(join(standalone, 'bin'));
+  await copyFile(bundlePath, standaloneEntry);
+  await copyFile(
+    join(npmProject, 'node_modules/run/dist/bin', basename(target.output)),
+    join(standalone, 'bin', basename(target.output)),
+  );
+  await runVerification(standaloneEntry, standalone);
 
   const pnpmProject = join(directory, 'pnpm-project');
   await mkdir(pnpmProject, { recursive: true });
@@ -164,14 +189,7 @@ try {
   });
   const pnpmEntry = join(pnpmProject, 'verify.mjs');
   await writeFile(pnpmEntry, verificationSource);
-  await execFileAsync(process.execPath, [pnpmEntry], {
-    cwd: pnpmProject,
-    env: {
-      ...commandEnvironment,
-      NODE_NO_WARNINGS: '1',
-      RUN_CONTINUATION_SECRET: 'run-package-verification-secret-key',
-    },
-  });
+  await runVerification(pnpmEntry, pnpmProject);
 
   for (const project of [npmProject, pnpmProject]) {
     const manifest = JSON.parse(
@@ -200,6 +218,7 @@ try {
         npm: 'passed',
         packageBytes: packed.size,
         pnpm: 'passed',
+        standalone: 'passed',
         unpackedBytes: packed.unpackedSize,
         version: packed.version,
       },
@@ -208,7 +227,8 @@ try {
     )}\n`,
   );
 } finally {
-  await rm(directory, { force: true, recursive: true });
+  // Windows can keep the installed executable locked briefly after the host exits.
+  await rm(directory, { force: true, maxRetries: 8, recursive: true });
 }
 
 async function assertPortableSourceMaps(root) {

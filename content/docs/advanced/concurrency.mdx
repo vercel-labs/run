@@ -18,8 +18,7 @@ create parallel host function requests with `Promise.all()`. The
 `maxInFlightBridgeRequests` limit controls how many of those requests may
 remain active at once.
 
-Each active sandbox invocation occupies one worker from the process-wide worker
-pool. The worker cap controls how many invocations may execute simultaneously
+Each active sandbox invocation starts a new worker process. The worker cap controls how many invocations may execute simultaneously
 across every runner in the process.
 
 `run` does not maintain an unbounded waiting queue. When the worker cap is
@@ -84,6 +83,11 @@ setMaxWorkers();
 Choose the cap with both QuickJS memory and worker overhead in mind. A worker
 can consume more memory than the configured guest `memoryLimitBytes`, so
 `memoryLimitBytes` is not the total cost of an invocation.
+
+Standby processes and background compilation use only spare worker slots and
+estimated memory. A new invocation can claim a pristine standby or reclaim
+capacity from background work. `setMaxWorkers(1)` disables both kinds of
+background work. An existing compiled cache can still be used.
 
 ## Admission
 

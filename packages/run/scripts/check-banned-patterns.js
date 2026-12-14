@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * Lint script to detect potentially unsafe code patterns.
  *
@@ -296,13 +295,13 @@ const BANNED_PATTERNS = [
     ],
   },
   {
-    name: 'createRequire() usage outside approved worker module',
+    name: 'createRequire() usage in runtime source',
     // Skip comment lines
     pattern: /^(?!\s*(?:\/\/|\/?\*)).*\bcreateRequire\s*\(/,
-    filePattern: /src\/(?!commands\/python3\/worker\.ts$).*\.ts$/,
+    filePattern: /src\/.*\.ts$/,
     message:
       'createRequire can expose unrestricted module-loading behavior and should be\n' +
-      'confined to audited worker bootstrap code.',
+      'confined to audited module-loading boundaries.',
     solutions: [
       'Use static imports for known dependencies',
       'If truly needed, confine to an audited module and document the threat model',
@@ -310,10 +309,10 @@ const BANNED_PATTERNS = [
     ],
   },
   {
-    name: 'Module._load/_resolveFilename access outside approved worker module',
+    name: 'Module._load/_resolveFilename access in runtime source',
     // Skip comment lines
     pattern: /^(?!\s*(?:\/\/|\/?\*)).*\._(?:load|resolveFilename)\s*\(/,
-    filePattern: /src\/(?!commands\/python3\/worker\.ts$).*\.ts$/,
+    filePattern: /src\/.*\.ts$/,
     message:
       'Direct Module._load/_resolveFilename access bypasses normal module boundaries\n' +
       'and can reintroduce dangerous host-module execution paths.',
@@ -321,6 +320,19 @@ const BANNED_PATTERNS = [
       'Use normal static imports',
       'If unavoidable, isolate in one audited module with clear invariants',
       'Use @banned-pattern-ignore only with concrete approval rationale',
+    ],
+  },
+  {
+    name: 'Child process shell invocation',
+    // Skip comment lines
+    pattern: /^(?!\s*(?:\/\/|\/?\*)).*\bshell\s*:\s*true\b/,
+    filePattern: /src\/.*\.ts$/,
+    message:
+      'Spawning a child process with shell: true passes arguments through a host\n' +
+      'shell and creates command-injection risks.',
+    solutions: [
+      'Pass an explicit executable path and argv array with shell: false',
+      'Avoid invoking a host shell from runtime source',
     ],
   },
   {
@@ -914,7 +926,9 @@ function isLineSafe(lines, lineIndex, pattern, filePath) {
  * @param {string} filePath
  */
 function scanFile(filePath) {
-  if (shouldSkipFile(filePath)) {
+  // Match path-scoped rules identically on Windows, but keep native paths for I/O.
+  const rulePath = filePath.split(sep).join('/');
+  if (shouldSkipFile(rulePath)) {
     return;
   }
 
@@ -936,7 +950,7 @@ function scanFile(filePath) {
     if (fd !== undefined) {closeSync(fd);}
   }
   const lines = content.split('\n');
-  const isSecurityModule = /src\/security\//.test(filePath);
+  const isSecurityModule = /src\/security\//.test(rulePath);
 
   // First pass: collect all ignore comments in this file
   for (let i = 0; i < lines.length; i++) {
@@ -962,7 +976,7 @@ function scanFile(filePath) {
       if (isSecurityModule && pattern.scanSecurity !== true) {
         continue;
       }
-      if (pattern.filePattern && !pattern.filePattern.test(filePath)) {
+      if (pattern.filePattern && !pattern.filePattern.test(rulePath)) {
         continue;
       }
       // Use a fresh regex for each test to avoid lastIndex issues
@@ -1021,7 +1035,7 @@ function safeRelativePath(path) {
     ? '.'
     : (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)
       ? '<outside-root>'
-      : rel);
+      : rel.split(sep).join('/'));
 }
 
 function isWithinRoot(canonicalPath) {
@@ -1078,7 +1092,8 @@ function scanDirectory(dir) {
 
   for (const entry of entries) {
     const fullPath = join(dir, entry);
-    if (SKIP_PATH_PATTERNS.some(pattern => pattern.test(fullPath))) {
+    const rulePath = fullPath.split(sep).join('/');
+    if (SKIP_PATH_PATTERNS.some(pattern => pattern.test(rulePath))) {
       continue;
     }
     let stat;
@@ -1162,10 +1177,12 @@ export function runScanner(scanRoot = process.cwd(), options = {}) {
     const byPattern = new Map();
     for (const v of violations) {
       const key = v.pattern.name;
-      if (!byPattern.has(key)) {
-        byPattern.set(key, []);
+      let list = byPattern.get(key);
+      if (!list) {
+        list = [];
+        byPattern.set(key, list);
       }
-      byPattern.get(key).push(v);
+      list.push(v);
     }
 
     console.error('\n\x1B[31m✖ Banned Code Patterns Detected\x1B[0m\n');
@@ -1192,7 +1209,7 @@ export function runScanner(scanRoot = process.cwd(), options = {}) {
       );
 
       for (const v of patternViolations) {
-        const relPath = relative(rootDir, v.file);
+        const relPath = safeRelativePath(v.file);
         console.error(`\x1B[36m${relPath}:${v.line}\x1B[0m`);
         console.error(v.context);
         console.error('');
@@ -1217,7 +1234,7 @@ export function runScanner(scanRoot = process.cwd(), options = {}) {
     );
 
     for (const ignore of unusedIgnores) {
-      const relPath = relative(rootDir, ignore.file);
+      const relPath = safeRelativePath(ignore.file);
       console.error(`\x1B[36m${relPath}:${ignore.line}\u001b[0m`);
       console.error(`  ${ignore.content}`);
       console.error('');

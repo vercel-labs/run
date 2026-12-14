@@ -6,7 +6,7 @@ description: Understand the environment where source code executes.
 # Sandbox
 
 The sandbox is the restricted JavaScript environment in which guest source
-executes. It is implemented with QuickJS inside a Node.js worker thread and is
+executes. It is implemented with QuickJS inside a standalone Wasm process and is
 created fresh for every invocation.
 
 The sandbox provides the JavaScript needed to compute over data, but no ambient
@@ -82,12 +82,11 @@ Every invocation receives a separate QuickJS context with its own global
 objects and values. The context is disposed when the invocation finishes, so
 guest state does not persist between invocations.
 
-Worker threads may be pooled and reused. Reusing a worker does not reuse the
-guest context that previously ran inside it.
-
-The sandbox is a separate JavaScript engine on a worker thread, with hardened
-globals, explicit host functions, serialization, and resource limits. It is not
-a container, a virtual machine, or a separate operating-system process.
+Processes are never pooled. Linux requires Bubblewrap at `/usr/bin/bwrap` and
+user namespace support. The launcher exposes the read-only executable and IPC
+pipes, without a network relay or writable scratch space. It fails if the jail
+cannot start. Windows and macOS have process separation but no equivalent OS
+jail. None of these paths provides a VM or per-tenant resource quotas.
 
 ## Trust
 

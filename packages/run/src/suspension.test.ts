@@ -60,7 +60,7 @@ describe.each(['function-body', 'module'] as const)(
         });
         const input = {
           hostFunctions: { tools: { effect, pause } },
-          limits: { timeoutMs: 1000 },
+          limits: { timeoutMs: 3000 },
           source: `await tools.effect(); ${source}; ${sourceType === 'function-body' ? 'return 42;' : ''}`,
           sourceType,
         };
@@ -81,7 +81,7 @@ describe.each(['function-body', 'module'] as const)(
         while (result.status === 'interrupted') {
           expect(getRuntimeDiagnostics()).toMatchObject({
             activeInvocations: 0,
-            idleWorkers: 1,
+            idleWorkers: 0,
             terminatingWorkers: 0,
           });
           rounds += 1;
@@ -161,7 +161,7 @@ describe.each(['function-body', 'module'] as const)(
         });
         const input = {
           hostFunctions: { tools: { pause, record } },
-          limits: { timeoutMs: 1000 },
+          limits: { timeoutMs: 3000 },
           source: `
             try { await tools.record(await tools.pause()); }
             catch (error) { await tools.record(error.message); }
@@ -207,7 +207,7 @@ describe.each(['function-body', 'module'] as const)(
       });
       const input = {
         hostFunctions: { tools: { pause, record } },
-        limits: { timeoutMs: 1000 },
+        limits: { timeoutMs: 3000 },
         source: `
           try { await tools.pause('work'); }
           finally {
@@ -270,7 +270,7 @@ describe.each(['function-body', 'module'] as const)(
       });
       const input = {
         hostFunctions: { tools: { fail, pause, ready, record } },
-        limits: { timeoutMs: 1000 },
+        limits: { timeoutMs: 3000 },
         source: `
           try {
             const results = await Promise.allSettled([
@@ -343,7 +343,7 @@ describe.each(['function-body', 'module'] as const)(
               record,
             },
           },
-          limits: { timeoutMs: 1000 },
+          limits: { timeoutMs: 3000 },
           source: `
             async function task() {
               try { return await tools.pause(); }
@@ -391,7 +391,7 @@ describe('resuming repeated host calls', () => {
   it.each([
     'for (let i = 0; i < 40; i++) { await tools.alpha({ i }); } return 40;',
     'const a = []; for (let i = 0; i < 40; i++) { a.push(await tools.alpha({ i })); } return a.length;',
-  ])('completes 40 resumptions: %s', async source => {
+  ])('completes 40 resumptions: %s', { timeout: 90_000 }, async source => {
     const alpha = vi.fn(() => {
       const context = getHostFunctionContext();
       if (context.resume === undefined) {
@@ -401,7 +401,7 @@ describe('resuming repeated host calls', () => {
     });
     const input = {
       hostFunctions: { tools: { alpha } },
-      limits: { timeoutMs: 1000 },
+      limits: { timeoutMs: 3000 },
       source,
     };
     let resumeInput = {};

@@ -1,7 +1,15 @@
 import { AsyncResource } from 'node:async_hooks';
 import { Buffer } from 'node:buffer';
 import { createHash, randomBytes } from 'node:crypto';
-import { Worker } from 'node:worker_threads';
+import {
+  createRuntimeWorker,
+  getSandboxMode,
+  getStandbyWorkerCount,
+  measureJsonBytes,
+  reclaimBackgroundWorkers,
+} from './process-worker.js';
+import type { RuntimeWorker as Worker } from './process-worker.js';
+import { normalizeUserSourceStack } from './source-stack.js';
 import {
   RunAbortedError,
   RunBridgeLimitError,
@@ -50,6 +58,7 @@ import type {
   ContinuationOperationContext,
 } from '../types.js';
 import {
+  canReclaimWorkerMemory,
   getMaxWorkers,
   markWorkerMemoryStarted,
   releaseWorkerMemory,
@@ -64,25 +73,15 @@ import type {
   WorkerHostFunctionRequest,
 } from './protocol.js';
 import { assertWorkerToMainMessage } from './protocol-validation.js';
-import { INLINE_RUN_WORKER_SOURCE } from './worker-source.js';
 import {
-  SyncBridgeHeader,
   SyncBridgeRequestKind,
-  SyncBridgeState,
   MAX_SYNC_BRIDGE_BUFFER_BYTES,
-  createSyncBridgeBuffer,
   getSyncBridgeBufferBytes,
-  getSyncBridgeViews,
-  readSyncBridgeRequest,
-  waitAsyncForSyncBridgeChange,
-  writeSyncBridgeResponse,
 } from './sync-bridge-protocol.js';
-import type { SyncBridgeResponse } from './sync-bridge-protocol.js';
-
-interface PooledWorker {
-  worker: Worker;
-  destroyed: boolean;
-}
+import type {
+  SyncBridgeRequest,
+  SyncBridgeResponse,
+} from './sync-bridge-protocol.js';
 
 const getSyncBridgeHostFunctionName = (
   kind: SyncBridgeRequestKind,
@@ -128,11 +127,7 @@ interface DecodedContinuation {
 let invocationCounter = 0;
 let activeInvocations = 0;
 let terminatingWorkers = 0;
-let inlineWorkerUrl: URL | undefined;
-const idleWorkers: PooledWorker[] = [];
 let workerFactory: () => Worker = createRuntimeWorker;
-const isBunRuntime = (globalThis as { Bun?: unknown }).Bun !== undefined;
-const BUN_WORKER_TERMINATE_GRACE_MS = 100;
 // Budget failures the worker reports for guest work. They end the invocation
 // even when an interruption is pending, so suspending never resets a budget
 // that guest code has already exhausted.
@@ -159,7 +154,6 @@ const runInBackground = async (operation: Promise<unknown>): Promise<void> => {
 export function setRuntimeWorkerFactoryForTest(
   factory: (() => Worker) | undefined,
 ): void {
-  trimIdleWorkers(0);
   workerFactory = factory ?? createRuntimeWorker;
 }
 
@@ -168,29 +162,49 @@ export function getRuntimeDiagnostics(): {
   activeInvocations: number;
   idleWorkers: number;
   destroyedIdleWorkers: number;
+  sandboxMode: string;
+  standbyWorkers: number;
   terminatingWorkers: number;
 } {
   return {
     activeInvocations,
-    destroyedIdleWorkers: idleWorkers.filter(worker => worker.destroyed).length,
-    idleWorkers: idleWorkers.length,
+    destroyedIdleWorkers: 0,
+    idleWorkers: 0,
+    sandboxMode: getSandboxMode(),
+    standbyWorkers: getStandbyWorkerCount(),
     terminatingWorkers,
   };
 }
 
-async function readContinuation(
+async function prepareExecution(
   input: InternalRunInput,
   options: NormalizedRunOptions,
   deadlineMs: number,
-  scopeHash: string,
-): Promise<RunContinuationState | undefined> {
+  moduleMode: boolean,
+) {
+  const originalScope = createContinuationScopeHash(input, options);
+  // Prior transforms differed on lone surrogates across Node and Bun. Bind
+  // lossless execution to a distinct digest only for affected source. Keep
+  // the original scope and transform throughout an existing workflow.
+  const scopeHash = /\p{Cs}/u.test(input.source)
+    ? createHash('sha256')
+        .update('run:source-utf16:')
+        .update(originalScope)
+        .update(input.source, 'utf16le')
+        .digest('hex')
+    : originalScope;
+  const prepare = (legacy: boolean, state?: RunContinuationState) => {
+    const source = transformSource(input.source, moduleMode, legacy);
+    assertSourceSize(source, options.maxSourceBytes);
+    return { scopeHash: legacy ? originalScope : scopeHash, source, state };
+  };
   if (input.continuation === undefined) {
     if ((input.resolutions?.length ?? 0) > 0) {
       throw new RunProtocolError(
         'Interruption resolutions require a continuation.',
       );
     }
-    return undefined;
+    return prepare(false);
   }
   assertContinuationTokenSize(input.continuation, options.maxContinuationBytes);
   const { state, transaction } = await decodeContinuation(
@@ -201,8 +215,18 @@ async function readContinuation(
   );
   let commitStarted = false;
   try {
-    assertContinuationState(state, input.source, scopeHash, options);
+    const legacy =
+      scopeHash !== originalScope &&
+      isPlainRecord(state) &&
+      state.scopeHash === originalScope;
+    assertContinuationState(
+      state,
+      input.source,
+      legacy ? originalScope : scopeHash,
+      options,
+    );
     assertContinuationResolutions(state, input, options);
+    const execution = prepare(legacy, state);
     if (transaction !== undefined) {
       if (input.abortSignal?.aborted) {
         throw new RunAbortedError();
@@ -213,7 +237,7 @@ async function readContinuation(
       commitStarted = true;
       await transaction.commit();
     }
-    return state;
+    return execution;
   } catch (error) {
     if (transaction !== undefined && !commitStarted) {
       await transaction.rollback();
@@ -405,11 +429,27 @@ export async function runManaged(input: InternalRunInput): Promise<RunResult> {
       },
     );
   }
-  const maxWorkers = getMaxWorkers({
-    activeInvocations,
-    additionalMemoryBytes: syncBridgeBytes,
-    memoryLimitBytes: normalizedOptions.memoryLimitBytes,
-  });
+  const capacity = () =>
+    getMaxWorkers({
+      activeInvocations,
+      additionalMemoryBytes: syncBridgeBytes,
+      memoryLimitBytes: normalizedOptions.memoryLimitBytes,
+    });
+  let maxWorkers = capacity();
+  // Live memory can include a speculative child. Recheck after reclaiming it,
+  // but never queue behind other invocations or bypass the hard worker cap.
+  if (canReclaimWorkerMemory(maxWorkers, reserveWorkers)) {
+    const draining = reclaimBackgroundWorkers();
+    if (draining) {
+      await raceContinuationOperation(
+        () => draining,
+        input.abortSignal,
+        deadlineMs,
+        normalizedOptions.timeoutMs,
+      );
+      maxWorkers = capacity();
+    }
+  }
   if (activeInvocations >= maxWorkers) {
     throw new RunConcurrencyError(maxWorkers);
   }
@@ -436,17 +476,15 @@ export async function runManaged(input: InternalRunInput): Promise<RunResult> {
     const sourceType =
       input.sourceType ??
       (input.moduleLoader === undefined ? 'function-body' : 'module');
-    const transformedSource = transformSource(
-      input.source,
-      sourceType === 'module',
-    );
-    assertSourceSize(transformedSource, normalizedOptions.maxSourceBytes);
-    const scopeHash = createContinuationScopeHash(input, normalizedOptions);
-    const continuationState = await readContinuation(
+    const {
+      source: transformedSource,
+      scopeHash,
+      state: continuationState,
+    } = await prepareExecution(
       input,
       normalizedOptions,
       deadlineMs,
-      scopeHash,
+      sourceType === 'module',
     );
     const normalizedResolutions = (input.resolutions ?? []).map(resolution => ({
       interruptionId: resolution.interruptionId,
@@ -467,7 +505,6 @@ export async function runManaged(input: InternalRunInput): Promise<RunResult> {
       ...input,
       ...(continuationState === undefined ? {} : { continuationState }),
       deadlineMs,
-      maxWorkers,
       memoryReservation,
       normalizedOptions: workerOptions,
       originalSource: input.source,
@@ -479,10 +516,8 @@ export async function runManaged(input: InternalRunInput): Promise<RunResult> {
     });
     return await run.result;
   } finally {
-    releaseInvocationSlot(
-      normalizedOptions.memoryLimitBytes,
-      memoryReservation,
-    );
+    activeInvocations -= 1;
+    releaseWorkerMemory(memoryReservation);
   }
 }
 
@@ -509,7 +544,6 @@ function startWorkerRun({
   continuationState,
   normalizedOptions,
   timeoutErrorMs,
-  maxWorkers,
   memoryReservation,
   scopeHash,
   deadlineMs,
@@ -519,26 +553,14 @@ function startWorkerRun({
   continuationState?: RunContinuationState;
   normalizedOptions: NormalizedRunOptions;
   timeoutErrorMs: number;
-  maxWorkers: number;
   memoryReservation: WorkerMemoryReservation;
   scopeHash: string;
   deadlineMs: number;
 }): ManagedWorkerRun {
   invocationCounter += 1;
   const invocationId = `run-${invocationCounter}`;
-  const syncBridge =
-    moduleLoader !== undefined || syncHostFunctionManifest.size > 0
-      ? createSyncBridgeBuffer(
-          normalizedOptions.maxHostFunctionInputBytes,
-          normalizedOptions.maxHostFunctionOutputBytes,
-        )
-      : undefined;
-  const syncBridgeHeader =
-    syncBridge === undefined
-      ? undefined
-      : getSyncBridgeViews(syncBridge).header;
-  const pooledWorker = acquireWorker(maxWorkers);
-  const { worker } = pooledWorker;
+  const worker = workerFactory();
+  let consoleBytes = 0;
   const invocationContext = new AsyncResource('run:invocation');
   const bindInvocationContext =
     <Args extends unknown[]>(
@@ -555,11 +577,8 @@ function startWorkerRun({
   let resultMessage: WorkerResultMessage | undefined;
   let callerSettled = false;
   let terminalReached = false;
-  let workerCleanedUp = false;
   let workerCleanup: Promise<void> | undefined;
   let totalBridgeRequests = 0;
-  let nextBridgeRequestIndex = 1;
-  let bridgeRequestTurnHeld = false;
   let asyncBridgeRequests = 0;
   let syncBridgeRequests = 0;
   let syncBridgeOperationInFlight = false;
@@ -572,11 +591,6 @@ function startWorkerRun({
   let workerIdleResponseCount = 0;
   let bridgeResponsesSent = 0;
   const seenWorkerRequestIds = new Set<string>();
-  const arrivedBridgeRequestIndexes = new Set<number>();
-  const bridgeRequestTurnWaiters = new Map<
-    number,
-    ReturnType<typeof createPromiseWithResolvers<null>>
-  >();
   const ledger: RunLedgerEntry[] = structuredClone(
     continuationState?.ledger ?? [],
   );
@@ -613,21 +627,9 @@ function startWorkerRun({
     }
   };
 
-  const cleanupWorker = (reuseWorker: boolean): Promise<void> => {
+  const cleanupWorker = (): Promise<void> => {
     if (workerCleanup !== undefined) {
       return workerCleanup;
-    }
-    if (workerCleanedUp) {
-      return Promise.resolve();
-    }
-    workerCleanedUp = true;
-    if (syncBridgeHeader !== undefined) {
-      Atomics.store(
-        syncBridgeHeader,
-        SyncBridgeHeader.State,
-        SyncBridgeState.Closed,
-      );
-      Atomics.notify(syncBridgeHeader, SyncBridgeHeader.State);
     }
     clearTimeout(timeoutHandle);
     outerAbortSignal?.removeEventListener('abort', onAbort);
@@ -635,12 +637,8 @@ function startWorkerRun({
     worker.off('error', onError);
     worker.off('exit', onExit);
     invocationContext.emitDestroy();
-    if (reuseWorker) {
-      releaseWorker(pooledWorker);
-      workerCleanup = Promise.resolve();
-    } else {
-      workerCleanup = destroyWorker(pooledWorker);
-    }
+    // A job owns its slot until the child has actually closed, even on success.
+    workerCleanup = terminateWorker(worker);
     return workerCleanup;
   };
 
@@ -657,11 +655,14 @@ function startWorkerRun({
   };
 
   const settleAfterWorkerCleanup = async (
-    reuseWorker: boolean,
     settle: () => void,
   ): Promise<void> => {
-    await cleanupWorker(reuseWorker);
-    settleCaller(settle);
+    try {
+      await cleanupWorker();
+      settleCaller(settle);
+    } catch (error) {
+      settleCaller(() => rejectResult(error));
+    }
   };
 
   const failTerminal = (error: unknown) => {
@@ -669,98 +670,47 @@ function startWorkerRun({
       return;
     }
     terminalReached = true;
-    for (const waiter of bridgeRequestTurnWaiters.values()) {
-      waiter.reject(error);
-    }
-    bridgeRequestTurnWaiters.clear();
     abortInvocation(error);
-    runInBackground(settleAfterWorkerCleanup(false, () => rejectResult(error)));
+    runInBackground(settleAfterWorkerCleanup(() => rejectResult(error)));
   };
 
-  const admitBridgeRequest = async (requestIndex: number): Promise<boolean> => {
+  // Both request kinds now share a single ordered stream. Never buffer a
+  // gap or allow a second request while the guest is synchronously blocked.
+  const admitBridgeRequest = (requestIndex: number): boolean => {
     if (terminalReached) {
       return false;
     }
     if (
-      !Number.isSafeInteger(requestIndex) ||
-      requestIndex < nextBridgeRequestIndex ||
-      arrivedBridgeRequestIndexes.has(requestIndex)
+      requestIndex !== totalBridgeRequests + 1 ||
+      syncBridgeOperationInFlight ||
+      suspensionSettling ||
+      interruptedResultPending !== undefined
     ) {
-      failTerminal(
-        new RunProtocolError(
-          `Worker sent invalid aggregate bridge request index ${requestIndex}.`,
-          { nextBridgeRequestIndex, requestIndex },
-        ),
-      );
-      return false;
-    }
-    arrivedBridgeRequestIndexes.add(requestIndex);
-    if (requestIndex === nextBridgeRequestIndex) {
-      bridgeRequestTurnHeld = true;
-    } else {
-      const waiter = createPromiseWithResolvers<null>();
-      bridgeRequestTurnWaiters.set(requestIndex, waiter);
-      try {
-        await waiter.promise;
-      } catch {
-        return false;
-      }
-    }
-    if (terminalReached) {
+      failTerminal(new RunProtocolError('Out-of-order bridge request.'));
       return false;
     }
     if (
-      !bridgeRequestTurnHeld ||
-      requestIndex !== nextBridgeRequestIndex ||
-      totalBridgeRequests + 1 !== requestIndex
+      totalBridgeRequests >= normalizedOptions.maxBridgeRequests ||
+      inFlightBridgeRequests >= normalizedOptions.maxInFlightBridgeRequests
     ) {
-      failTerminal(
-        new RunProtocolError(
-          `Aggregate bridge request order mismatch: expected ${nextBridgeRequestIndex}, received ${requestIndex}.`,
-        ),
-      );
-      return false;
-    }
-    if (totalBridgeRequests >= normalizedOptions.maxBridgeRequests) {
+      const limit =
+        totalBridgeRequests >= normalizedOptions.maxBridgeRequests
+          ? `${normalizedOptions.maxBridgeRequests} bridge request`
+          : `${normalizedOptions.maxInFlightBridgeRequests} in-flight bridge request`;
       failTerminal(
         new RunBridgeLimitError(
-          `JavaScript runtime exceeded the ${normalizedOptions.maxBridgeRequests} bridge request limit.`,
+          `JavaScript runtime exceeded the ${limit} limit.`,
           {
             invocationId,
             maxBridgeRequests: normalizedOptions.maxBridgeRequests,
+            maxInFlightBridgeRequests:
+              normalizedOptions.maxInFlightBridgeRequests,
           },
         ),
       );
       return false;
     }
     totalBridgeRequests += 1;
-    return true;
-  };
-
-  const releaseBridgeRequestTurn = (requestIndex: number): boolean => {
-    if (
-      terminalReached ||
-      !bridgeRequestTurnHeld ||
-      requestIndex !== nextBridgeRequestIndex
-    ) {
-      if (!terminalReached) {
-        failTerminal(
-          new RunProtocolError(
-            `Aggregate bridge request turn mismatch for ${requestIndex}.`,
-          ),
-        );
-      }
-      return false;
-    }
-    arrivedBridgeRequestIndexes.delete(requestIndex);
-    bridgeRequestTurnHeld = false;
-    nextBridgeRequestIndex += 1;
-    const waiter = bridgeRequestTurnWaiters.get(nextBridgeRequestIndex);
-    if (waiter !== undefined) {
-      bridgeRequestTurnWaiters.delete(nextBridgeRequestIndex);
-      bridgeRequestTurnHeld = true;
-      waiter.resolve(null);
-    }
     return true;
   };
 
@@ -775,18 +725,77 @@ function startWorkerRun({
     normalizedOptions.timeoutMs,
   );
 
+  function handleResult(message: WorkerResultMessage): void {
+    if (syncBridgeOperationInFlight && !isTerminalBudgetFailure(message)) {
+      failTerminal(new RunProtocolError('Result during synchronous request.'));
+      return;
+    }
+    if (!message.success && message.error?.code === 'RUN_USER_SOURCE_ERROR') {
+      message.error.stack = normalizeUserSourceStack({
+        ...message.error,
+        source,
+        stack: message.error.stack,
+      });
+    }
+    try {
+      if (message.success) {
+        if (message.valueJson === undefined) {
+          throw new RunProtocolError(
+            'JavaScript runtime worker result is missing its value.',
+          );
+        }
+        assertJsonPayloadSize(
+          message.valueJson,
+          normalizedOptions.maxResultBytes,
+          'JavaScript runtime result',
+        );
+      } else if (
+        Buffer.byteLength(JSON.stringify(message.error)) >
+        MAX_SERIALIZED_ERROR_BYTES
+      ) {
+        throw new RunProtocolError(
+          'JavaScript runtime worker error exceeds the result size limit.',
+        );
+      }
+    } catch (error) {
+      failTerminal(
+        error instanceof RunProtocolError
+          ? error
+          : new RunProtocolError(
+              'JavaScript runtime worker result is invalid.',
+            ),
+      );
+      return;
+    }
+    if (resultMessage !== undefined) {
+      failTerminal(
+        new RunProtocolError(
+          `Worker sent duplicate result for invocation ${invocationId}.`,
+          { invocationId },
+        ),
+      );
+      return;
+    }
+    resultMessage = message;
+    // An interruption cancels guest execution, but must not hide a terminal
+    // budget failure reported by the worker while suspension was settling.
+    if (isTerminalBudgetFailure(message)) {
+      failTerminal(deserializeResultError(message));
+    }
+  }
+
   const onMessage = bindInvocationContext((value: unknown) => {
     try {
-      assertWorkerToMainMessage(value);
+      assertWorkerToMainMessage(value, normalizedOptions);
     } catch (error) {
       failTerminal(error);
       return;
     }
+    if (terminalReached) {
+      return;
+    }
     const message = value;
     if (message.invocationId !== invocationId) {
-      if (message.type === 'bridge-idle') {
-        return;
-      }
       failTerminal(
         new RunProtocolError(
           `Worker message invocationId mismatch: expected ${invocationId}, received ${message.invocationId}.`,
@@ -801,51 +810,7 @@ function startWorkerRun({
     }
 
     if (message.type === 'result') {
-      try {
-        if (message.success) {
-          if (message.valueJson === undefined) {
-            throw new RunProtocolError(
-              'JavaScript runtime worker result is missing its value.',
-            );
-          }
-          assertJsonPayloadSize(
-            message.valueJson,
-            normalizedOptions.maxResultBytes,
-            'JavaScript runtime result',
-          );
-        } else if (
-          Buffer.byteLength(JSON.stringify(message.error)) >
-          MAX_SERIALIZED_ERROR_BYTES
-        ) {
-          throw new RunProtocolError(
-            'JavaScript runtime worker error exceeds the result size limit.',
-          );
-        }
-      } catch (error) {
-        failTerminal(
-          error instanceof RunProtocolError
-            ? error
-            : new RunProtocolError(
-                'JavaScript runtime worker result is invalid.',
-              ),
-        );
-        return;
-      }
-      if (resultMessage !== undefined) {
-        failTerminal(
-          new RunProtocolError(
-            `Worker sent duplicate result for invocation ${invocationId}.`,
-            { invocationId },
-          ),
-        );
-        return;
-      }
-      resultMessage = message;
-      // An interruption cancels guest execution, but must not hide a terminal
-      // budget failure reported by the worker while suspension was settling.
-      if (isTerminalBudgetFailure(message)) {
-        failTerminal(deserializeResultError(message));
-      }
+      handleResult(message);
       return;
     }
 
@@ -909,6 +874,23 @@ function startWorkerRun({
       return;
     }
 
+    if (message.type === 'console') {
+      consoleBytes += Buffer.byteLength(message.line);
+      if (consoleBytes > normalizedOptions.maxConsoleOutputBytes) {
+        failTerminal(
+          new RunProtocolError(
+            'Console output exceeded the configured budget.',
+          ),
+        );
+        return;
+      }
+      process[message.stream].write(message.line);
+      return;
+    }
+    if (message.type === 'sync-request') {
+      runInBackground(handleSyncRequest(message));
+      return;
+    }
     if (markWorkerRequest(message)) {
       runInBackground(handleHostFunctionRequest(message));
     }
@@ -919,7 +901,7 @@ function startWorkerRun({
       terminalReached = true;
       const interruptedResult = interruptedResultPending;
       runInBackground(
-        settleAfterWorkerCleanup(false, () => resolveResult(interruptedResult)),
+        settleAfterWorkerCleanup(() => resolveResult(interruptedResult)),
       );
       return;
     }
@@ -966,18 +948,13 @@ function startWorkerRun({
     },
     source,
     sourceType,
-    syncBridge,
     syncHostFunctionNamespaces: [...syncHostFunctionManifest.keys()],
     type: 'run',
   };
 
-  if (syncBridge !== undefined && syncBridgeHeader !== undefined) {
-    runInBackground(runSyncBridgeLoop(syncBridge, syncBridgeHeader));
-  }
-
   if (!terminalReached) {
     try {
-      // eslint-disable-next-line unicorn/require-post-message-target-origin -- Node.js Worker has no targetOrigin parameter.
+      // eslint-disable-next-line unicorn/require-post-message-target-origin -- Local IPC, not a browser window.
       worker.postMessage(runMessage);
     } catch (error) {
       failTerminal(error);
@@ -1021,27 +998,11 @@ function startWorkerRun({
     const { requestIndex } = message;
     const entryIndex = requestIndex - 1;
     const replayEntry = ledger[entryIndex];
-    if (!(await admitBridgeRequest(requestIndex))) {
-      return;
-    }
-    if (inFlightBridgeRequests >= normalizedOptions.maxInFlightBridgeRequests) {
-      failTerminal(
-        new RunBridgeLimitError(
-          `JavaScript runtime exceeded the ${normalizedOptions.maxInFlightBridgeRequests} in-flight bridge request limit.`,
-          {
-            invocationId,
-            maxInFlightBridgeRequests:
-              normalizedOptions.maxInFlightBridgeRequests,
-          },
-        ),
-      );
+    if (!admitBridgeRequest(requestIndex)) {
       return;
     }
     inFlightBridgeRequests += 1;
     try {
-      if (!releaseBridgeRequestTurn(requestIndex)) {
-        return;
-      }
       if (replayEntry !== undefined) {
         assertReplayMatches(replayEntry, message);
         if (replayEntry.status === 'fulfilled') {
@@ -1206,95 +1167,59 @@ function startWorkerRun({
     }
   }
 
-  async function runSyncBridgeLoop(
-    bridge: SharedArrayBuffer,
-    bridgeHeader: Int32Array,
-  ): Promise<void> {
+  async function handleSyncRequest(request: SyncBridgeRequest): Promise<void> {
     try {
-      for (;;) {
-        const state = Atomics.load(bridgeHeader, SyncBridgeHeader.State);
-        if (state === SyncBridgeState.Closed || terminalReached) {
-          return;
-        }
-        if (state === SyncBridgeState.Idle) {
-          await waitAsyncForSyncBridgeChange(
-            bridgeHeader,
-            SyncBridgeState.Idle,
-          );
-          continue;
-        }
-        if (state !== SyncBridgeState.Request) {
-          throw new RunProtocolError(
-            'Synchronous bridge entered an invalid request state.',
-          );
-        }
-        const request = readSyncBridgeRequest(bridge);
-        if (request.sequence !== syncBridgeRequests + 1) {
-          throw new RunProtocolError(
-            `Synchronous bridge request sequence mismatch: expected ${syncBridgeRequests + 1}, received ${request.sequence}.`,
-          );
-        }
-        if (Buffer.byteLength(request.name) > 1024) {
-          throw new RunProtocolError(
-            'Synchronous bridge request name exceeds 1024 bytes.',
-          );
-        }
-        assertJsonPayloadSize(
-          request.payload,
-          normalizedOptions.maxHostFunctionInputBytes,
-          'Synchronous bridge request arguments',
-        );
-        if (!(await admitBridgeRequest(request.requestIndex))) {
-          return;
-        }
-        if (suspensionSettling || interruptedResultPending !== undefined) {
-          throw new RunProtocolError(
-            'Synchronous bridge requests are forbidden while creating a continuation.',
-          );
-        }
-        const entryIndex = request.requestIndex - 1;
-        const replayEntry = ledger[entryIndex];
-        syncBridgeRequests += 1;
-        syncBridgeOperationInFlight = true;
-        if (!releaseBridgeRequestTurn(request.requestIndex)) {
-          return;
-        }
-        let response;
-        try {
-          if (replayEntry === undefined) {
-            response = await dispatchSyncBridgeRequest(
-              request.kind,
-              request.name,
-              request.payload,
-              request.sequence,
-              request.requestIndex,
-            );
-            assertSyncBridgeResponseSize(response);
-            if (continuationEnabled || continuationState !== undefined) {
-              recordSyncBridgeResponse(entryIndex, request, response);
-            }
-          } else {
-            response = replaySyncBridgeResponse(request, replayEntry);
-          }
-        } finally {
-          syncBridgeOperationInFlight = false;
-        }
-        if (terminalReached) {
-          return;
-        }
-        writeSyncBridgeResponse(bridge, response);
-        bridgeResponsesSent += 1;
-        Atomics.store(
-          bridgeHeader,
-          SyncBridgeHeader.State,
-          SyncBridgeState.Response,
-        );
-        Atomics.notify(bridgeHeader, SyncBridgeHeader.State);
-        await waitAsyncForSyncBridgeChange(
-          bridgeHeader,
-          SyncBridgeState.Response,
+      if (moduleLoader === undefined && syncHostFunctionManifest.size === 0) {
+        throw new RunProtocolError('Synchronous bridge is unavailable.');
+      }
+      if (request.sequence !== syncBridgeRequests + 1) {
+        throw new RunProtocolError(
+          `Synchronous bridge request sequence mismatch: expected ${syncBridgeRequests + 1}, received ${request.sequence}.`,
         );
       }
+      if (Buffer.byteLength(request.name) > 1024) {
+        throw new RunProtocolError(
+          'Synchronous bridge request name exceeds 1024 bytes.',
+        );
+      }
+      assertJsonPayloadSize(
+        request.payload,
+        normalizedOptions.maxHostFunctionInputBytes,
+        'Synchronous bridge request arguments',
+      );
+      if (!admitBridgeRequest(request.requestIndex)) {
+        return;
+      }
+      const entryIndex = request.requestIndex - 1;
+      const replayEntry = ledger[entryIndex];
+      syncBridgeRequests += 1;
+      syncBridgeOperationInFlight = true;
+      let response;
+      try {
+        if (replayEntry === undefined) {
+          response = await dispatchSyncBridgeRequest(
+            request.kind,
+            request.name,
+            request.payload,
+            request.sequence,
+            request.requestIndex,
+          );
+          assertSyncBridgeResponseSize(response);
+          if (continuationEnabled || continuationState !== undefined) {
+            recordSyncBridgeResponse(entryIndex, request, response);
+          }
+        } else {
+          response = replaySyncBridgeResponse(request, replayEntry);
+        }
+      } finally {
+        syncBridgeOperationInFlight = false;
+      }
+      if (terminalReached) {
+        return;
+      }
+      bridgeResponsesSent += 1;
+      // eslint-disable-next-line unicorn/require-post-message-target-origin -- Local IPC, not a browser window.
+      worker.postMessage({ invocationId, type: 'sync-response', ...response });
     } catch (error) {
       failTerminal(
         error instanceof RunError
@@ -1307,7 +1232,7 @@ function startWorkerRun({
   }
 
   function replaySyncBridgeResponse(
-    request: ReturnType<typeof readSyncBridgeRequest>,
+    request: SyncBridgeRequest,
     entry: RunLedgerEntry,
   ): SyncBridgeResponse {
     const bridgeKind = getSyncBridgeLedgerKind(request.kind);
@@ -1347,7 +1272,7 @@ function startWorkerRun({
 
   function recordSyncBridgeResponse(
     entryIndex: number,
-    request: ReturnType<typeof readSyncBridgeRequest>,
+    request: SyncBridgeRequest,
     response: SyncBridgeResponse,
   ): void {
     const common = {
@@ -1470,6 +1395,8 @@ function startWorkerRun({
         bridgeOutput = transformSource(output, true);
         assertSourceSize(bridgeOutput, normalizedOptions.maxSourceBytes);
       }
+      // Module source is itself a JSON string nested in the response frame.
+      measureJsonBytes(bridgeOutput);
       const encodedOutput = JSON.stringify(bridgeOutput);
       assertJsonPayloadSize(
         encodedOutput,
@@ -1652,7 +1579,7 @@ function startWorkerRun({
         return;
       }
       if (resultMessage === undefined) {
-        // eslint-disable-next-line unicorn/require-post-message-target-origin -- Node.js Worker has no targetOrigin parameter.
+        // eslint-disable-next-line unicorn/require-post-message-target-origin -- Local IPC, not a browser window.
         worker.postMessage({ invocationId, type: 'cancel' });
       }
     } catch (error) {
@@ -1666,7 +1593,7 @@ function startWorkerRun({
     }
     try {
       bridgeResponsesSent += 1;
-      // eslint-disable-next-line unicorn/require-post-message-target-origin -- Node.js Worker has no targetOrigin parameter.
+      // eslint-disable-next-line unicorn/require-post-message-target-origin -- Local IPC, not a browser window.
       worker.postMessage(message);
     } catch (error) {
       failTerminal(error);
@@ -1721,14 +1648,12 @@ function startWorkerRun({
           )
         : deserializeResultError(finalResultMessage);
       abortInvocation(error);
-      runInBackground(
-        settleAfterWorkerCleanup(false, () => rejectResult(error)),
-      );
+      runInBackground(settleAfterWorkerCleanup(() => rejectResult(error)));
       return;
     }
 
     runInBackground(
-      settleAfterWorkerCleanup(true, () =>
+      settleAfterWorkerCleanup(() =>
         settleWithResultMessage(
           finalResultMessage,
           resolveResult,
@@ -1760,7 +1685,7 @@ function startWorkerRun({
     }
     terminalReached = true;
     runInBackground(
-      settleAfterWorkerCleanup(true, () => resolveResult(interruptedResult)),
+      settleAfterWorkerCleanup(() => resolveResult(interruptedResult)),
     );
   }
 }
@@ -1828,121 +1753,13 @@ function getWorkerExecutionTimeoutMs(hostTimeoutMs: number): number {
   return Math.max(1, hostTimeoutMs - cleanupHeadroomMs);
 }
 
-function acquireWorker(maxPoolSize: number): PooledWorker {
-  let pooledWorker = idleWorkers.pop();
-  while (pooledWorker?.destroyed) {
-    pooledWorker = idleWorkers.pop();
-  }
-  pooledWorker ??= createWorker();
-  pooledWorker.worker.removeAllListeners('exit');
-  pooledWorker.worker.removeAllListeners('error');
-  pooledWorker.worker.ref();
-  trimIdleWorkers(Math.max(0, maxPoolSize - activeInvocations));
-  return pooledWorker;
-}
-
-function createWorker(): PooledWorker {
-  return {
-    destroyed: false,
-    worker: workerFactory(),
-  };
-}
-
-function createRuntimeWorker(): Worker {
-  if (isBunRuntime) {
-    return new Worker(INLINE_RUN_WORKER_SOURCE, { eval: true, execArgv: [] });
-  }
-  return new Worker(getInlineWorkerUrl(), {
-    env: { ...process.env, WATCH_REPORT_DEPENDENCIES: '' },
-    execArgv: [],
-  });
-}
-
-function getInlineWorkerUrl(): URL {
-  inlineWorkerUrl ??= new URL(
-    `data:text/javascript;base64,${Buffer.from(INLINE_RUN_WORKER_SOURCE).toString('base64')}`,
-  );
-  return inlineWorkerUrl;
-}
-
-function releaseWorker(pooledWorker: PooledWorker): void {
-  if (pooledWorker.destroyed) {
-    return;
-  }
-  const discardPooledWorker = () => {
-    pooledWorker.destroyed = true;
-    const index = idleWorkers.indexOf(pooledWorker);
-    if (index !== -1) {
-      idleWorkers.splice(index, 1);
-    }
-  };
-  pooledWorker.worker.once('exit', discardPooledWorker);
-  // An idle worker has no invocation-scoped listeners, so an 'error' at rest
-  // would reach a bare EventEmitter and throw in the host process.
-  pooledWorker.worker.once('error', discardPooledWorker);
-  pooledWorker.worker.unref();
-  idleWorkers.push(pooledWorker);
-}
-
-async function terminatePooledWorker(worker: Worker): Promise<void> {
-  const termination = Promise.resolve(worker.terminate());
-  if (!isBunRuntime) {
-    await termination;
-    return;
-  }
-
-  // Bun's worker_threads.terminate() can hang (oven-sh/bun#12616 and
-  // follow-ups), including when the thread is busy in QuickJS WASM. Bound the
-  // wait so caller settlement and pool accounting can proceed. The grace
-  // timer also keeps the event loop alive while we wait (oven-sh/bun#12614).
-  const grace = createPromiseWithResolvers<null>();
-  const graceHandle = setTimeout(
-    () => grace.resolve(null),
-    BUN_WORKER_TERMINATE_GRACE_MS,
-  );
-  try {
-    await Promise.race([termination, grace.promise]);
-  } finally {
-    clearTimeout(graceHandle);
-  }
-}
-
-async function destroyWorker(pooledWorker: PooledWorker): Promise<void> {
-  if (pooledWorker.destroyed) {
-    return;
-  }
-  pooledWorker.destroyed = true;
-  pooledWorker.worker.removeAllListeners();
+async function terminateWorker(worker: Worker): Promise<void> {
   terminatingWorkers += 1;
   try {
-    await terminatePooledWorker(pooledWorker.worker);
-  } catch {
-    // The worker may already have exited between the state check and terminate.
+    await worker.terminate();
   } finally {
-    terminatingWorkers = Math.max(0, terminatingWorkers - 1);
+    terminatingWorkers -= 1;
   }
-}
-
-function trimIdleWorkers(maxIdleWorkers: number): void {
-  while (idleWorkers.length > maxIdleWorkers) {
-    const pooledWorker = idleWorkers.pop();
-    if (pooledWorker !== undefined) {
-      runInBackground(destroyWorker(pooledWorker));
-    }
-  }
-}
-
-function releaseInvocationSlot(
-  memoryLimitBytes: number,
-  memoryReservation: WorkerMemoryReservation,
-): void {
-  activeInvocations = Math.max(0, activeInvocations - 1);
-  releaseWorkerMemory(memoryReservation);
-  const maxWorkers = getMaxWorkers({
-    activeInvocations,
-    memoryLimitBytes,
-  });
-  trimIdleWorkers(Math.max(0, maxWorkers - activeInvocations));
 }
 
 function settleWithResultMessage(
@@ -1974,5 +1791,5 @@ function deserializeResultError(message: WorkerResultMessage): Error {
 }
 
 function ledgerEntryBytes(entry: RunLedgerEntry): number {
-  return Buffer.byteLength(JSON.stringify(entry));
+  return measureJsonBytes(entry, Number.MAX_SAFE_INTEGER);
 }

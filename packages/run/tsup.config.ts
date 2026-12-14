@@ -4,7 +4,13 @@ export default defineConfig([
   {
     bundle: false,
     dts: false,
-    entry: ['src/**/*.ts', '!src/**/*.test.ts', '!src/utils/serde.ts'],
+    // The TS guest clock remains a reference model for tests, not runtime code.
+    entry: [
+      'src/**/*.ts',
+      '!src/**/*.test.ts',
+      '!src/runtime/guest-clock.ts',
+      '!src/utils/serde.ts',
+    ],
     format: ['esm'],
     platform: 'node',
     sourcemap: true,
@@ -26,7 +32,6 @@ export default defineConfig([
     },
     entry: {
       index: 'src/index.ts',
-      'runtime/worker-source': 'src/runtime/worker-source.ts',
     },
     format: ['esm'],
     platform: 'node',

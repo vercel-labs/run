@@ -7,7 +7,7 @@
     "quickjs",
     "runtime",
     "sandbox",
-    "workers"
+    "wasm"
   ],
   "type": "module",
   "license": "Apache-2.0",
@@ -29,12 +29,13 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
-    "build": "pnpm clean && tsup --tsconfig tsconfig.build.json && node scripts/embed-inline-worker.mjs",
+    "build": "pnpm clean && tsup --tsconfig tsconfig.build.json && node scripts/embed-guest-serde.mjs && pnpm build:native",
     "build:watch": "node scripts/build-watch.mjs",
-    "check": "pnpm lint:banned && ultracite check",
+    "check": "pnpm lint:banned && ultracite check && pnpm check:native",
+    "check:native": "node scripts/check-native.mjs",
     "clean": "del-cli dist *.tsbuildinfo",
     "fix": "ultracite fix",
-    "type-check": "tsc -p tsconfig.build.json --noEmit && tsc -p src/tsconfig.json",
+    "type-check": "tsc -p tsconfig.build.json --noEmit && tsc -p src/tsconfig.json && tsc -p scripts/tsconfig.json",
     "test": "pnpm test:node && pnpm test:package",
     "test:bun": "pnpm build && pnpm test:bun:ci",
     "test:bun:ci": "bun scripts/bun-smoke.mjs && bun --bun vitest --run && bun --bun vitest --mode package --run",
@@ -49,9 +50,10 @@
     "lint:banned": "node scripts/check-banned-patterns.js",
     "benchmark": "pnpm build && node scripts/benchmark.mjs",
     "verify:dependencies": "node scripts/verify-dependencies.mjs",
-    "verify:embedded-worker": "node scripts/verify-embedded-worker.mjs",
-    "verify:package": "pnpm build && pnpm type-check && node scripts/verify-embedded-worker.mjs && node scripts/verify-package.mjs",
-    "prepack": "node scripts/verify-embedded-worker.mjs"
+    "verify:package": "pnpm build && pnpm type-check && pnpm verify:native && node scripts/verify-package.mjs",
+    "prepack": "node scripts/verify-native.mjs",
+    "build:native": "node scripts/build-native.mjs",
+    "verify:native": "node scripts/verify-native.mjs"
   },
   "devDependencies": {
     "@types/node": "22.19.19",
@@ -78,7 +80,15 @@
     "node": ">=20.19.0"
   },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "executableFiles": [
+      "dist/bin/run-darwin-arm64",
+      "dist/bin/run-darwin-x64",
+      "dist/bin/run-linux-arm64",
+      "dist/bin/run-linux-x64",
+      "dist/bin/run-win32-arm64.exe",
+      "dist/bin/run-win32-x64.exe"
+    ]
   },
   "homepage": "https://github.com/vercel-labs/run/tree/main/packages/run#readme",
   "repository": {

@@ -1,4 +1,8 @@
 import type {
+  SyncBridgeRequest,
+  SyncBridgeResponse,
+} from './sync-bridge-protocol.js';
+import type {
   NormalizedRunOptions,
   RunDeterminismState,
   SerializableError,
@@ -13,7 +17,6 @@ export interface WorkerRunMessage {
   syncHostFunctionNamespaces: string[];
   moduleLoader: boolean;
   sourceType: 'function-body' | 'module';
-  syncBridge: SharedArrayBuffer | undefined;
   determinism: RunDeterminismState;
   options: Pick<
     NormalizedRunOptions,
@@ -80,6 +83,13 @@ export interface WorkerBridgeIdleMessage {
 }
 
 export type WorkerToMainMessage =
+  | (SyncBridgeRequest & { type: 'sync-request'; invocationId: string })
+  | {
+      type: 'console';
+      invocationId: string;
+      stream: 'stdout' | 'stderr';
+      line: string;
+    }
   | WorkerHostFunctionRequest
   | WorkerBridgeIdleMessage
   | WorkerResultMessage
@@ -87,6 +97,7 @@ export type WorkerToMainMessage =
   | WorkerReadyMessage;
 
 export type MainToWorkerMessage =
+  | (SyncBridgeResponse & { type: 'sync-response'; invocationId: string })
   | WorkerRunMessage
   | WorkerCancelMessage
   | WorkerBridgeResponse;
