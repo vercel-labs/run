@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { RunProtocolError } from '../errors.js';
 import type { NormalizedRunOptions, SerializableError } from '../types.js';
+import { isWireSentinel } from './invocation-sentinel.js';
 import type { MainToWorkerMessage, WorkerToMainMessage } from './protocol.js';
 import {
   MAX_SYNC_BRIDGE_BUFFER_BYTES,
@@ -29,8 +30,16 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isTimestamp = (value: unknown): value is number =>
   Number.isSafeInteger(value) && (value as number) >= 0;
 
+const isFrameSeq = (value: unknown): value is number =>
+  Number.isSafeInteger(value) && (value as number) >= 1;
+
 const isIdentifier = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= 512;
+
+const hasValidEnvelope = (value: Record<string, unknown>): boolean =>
+  isIdentifier(value.invocationId) &&
+  isWireSentinel(value.sentinel) &&
+  isFrameSeq(value.frameSeq);
 
 const assertExactKeys = (
   value: Record<string, unknown>,
@@ -103,17 +112,24 @@ const isDeterminism = (value: unknown): boolean => {
 };
 
 const assertWorkerLifecycle = (value: Record<string, unknown>): void => {
-  assertExactKeys(value, ['invocationId', 'type']);
-  if (!isIdentifier(value.invocationId)) {
+  assertExactKeys(value, ['frameSeq', 'invocationId', 'sentinel', 'type']);
+  if (!hasValidEnvelope(value)) {
     throw invalidMessage(String(value.type));
   }
 };
 
 const assertResult = (value: Record<string, unknown>): void => {
   if (value.success === true) {
-    assertExactKeys(value, ['invocationId', 'success', 'type', 'valueJson']);
+    assertExactKeys(value, [
+      'frameSeq',
+      'invocationId',
+      'sentinel',
+      'success',
+      'type',
+      'valueJson',
+    ]);
     if (
-      !isIdentifier(value.invocationId) ||
+      !hasValidEnvelope(value) ||
       typeof value.valueJson !== 'string' ||
       value.valueJson.length === 0
     ) {
@@ -121,10 +137,17 @@ const assertResult = (value: Record<string, unknown>): void => {
     }
     return;
   }
-  assertExactKeys(value, ['error', 'invocationId', 'success', 'type']);
+  assertExactKeys(value, [
+    'error',
+    'frameSeq',
+    'invocationId',
+    'sentinel',
+    'success',
+    'type',
+  ]);
   if (
     value.success !== false ||
-    !isIdentifier(value.invocationId) ||
+    !hasValidEnvelope(value) ||
     !isSerializableError(value.error)
   ) {
     throw invalidMessage('result');
@@ -133,13 +156,15 @@ const assertResult = (value: Record<string, unknown>): void => {
 
 const assertBridgeIdle = (value: Record<string, unknown>): void => {
   assertExactKeys(value, [
+    'frameSeq',
     'invocationId',
     'requestCount',
     'responseCount',
+    'sentinel',
     'type',
   ]);
   if (
-    !isIdentifier(value.invocationId) ||
+    !hasValidEnvelope(value) ||
     !Number.isSafeInteger(value.requestCount) ||
     (value.requestCount as number) < 0 ||
     !Number.isSafeInteger(value.responseCount) ||
@@ -155,15 +180,17 @@ const assertHostFunctionRequest = (
   maxInputBytes?: number,
 ): void => {
   assertExactKeys(value, [
+    'frameSeq',
     'hostFunctionName',
     'inputJson',
     'invocationId',
     'requestId',
     'requestIndex',
+    'sentinel',
     'type',
   ]);
   if (
-    !isIdentifier(value.invocationId) ||
+    !hasValidEnvelope(value) ||
     !isIdentifier(value.requestId) ||
     !Number.isSafeInteger(value.requestIndex) ||
     (value.requestIndex as number) <= 0 ||
@@ -176,15 +203,17 @@ const assertHostFunctionRequest = (
 
 const assertBridgeResponse = (value: Record<string, unknown>): void => {
   const common =
-    isIdentifier(value.invocationId) &&
+    hasValidEnvelope(value) &&
     isIdentifier(value.requestId) &&
     typeof value.success === 'boolean' &&
     isTimestamp(value.dateNowMs);
   if (value.success === true) {
     assertExactKeys(value, [
       'dateNowMs',
+      'frameSeq',
       'invocationId',
       'requestId',
+      'sentinel',
       'success',
       'type',
       'valueJson',
@@ -201,8 +230,10 @@ const assertBridgeResponse = (value: Record<string, unknown>): void => {
   assertExactKeys(value, [
     'dateNowMs',
     'error',
+    'frameSeq',
     'invocationId',
     'requestId',
+    'sentinel',
     'success',
     'type',
   ]);
@@ -217,15 +248,17 @@ type AssertMainToWorkerMessage = (
 
 function assertSyncResponse(value: Record<string, unknown>): void {
   assertExactKeys(value, [
+    'frameSeq',
     'type',
     'invocationId',
+    'sentinel',
     'sequence',
     'success',
     value.success === true ? 'payload' : 'error',
     ...(value.dateNowMs === undefined ? [] : ['dateNowMs']),
   ]);
   if (
-    !isIdentifier(value.invocationId) ||
+    !hasValidEnvelope(value) ||
     !isTimestamp(value.sequence) ||
     !value.sequence ||
     (value.dateNowMs !== undefined && !isTimestamp(value.dateNowMs)) ||
@@ -257,17 +290,20 @@ export const assertMainToWorkerMessage: AssertMainToWorkerMessage = value => {
     assertExactKeys(value, [
       'bridgeRequestAccounting',
       'determinism',
+      'frameSeq',
       'hostFunctionNamespaces',
       'invocationId',
       'moduleLoader',
       'options',
+      'sentinel',
       'source',
       'sourceType',
       'syncHostFunctionNamespaces',
       'type',
     ]);
     if (
-      !isIdentifier(value.invocationId) ||
+      !hasValidEnvelope(value) ||
+      value.frameSeq !== 1 ||
       typeof value.source !== 'string' ||
       !validNamespaces(value.hostFunctionNamespaces) ||
       !validNamespaces(value.syncHostFunctionNamespaces) ||
@@ -291,8 +327,8 @@ export const assertMainToWorkerMessage: AssertMainToWorkerMessage = value => {
     return;
   }
   if (value.type === 'cancel') {
-    assertExactKeys(value, ['invocationId', 'type']);
-    if (!isIdentifier(value.invocationId)) {
+    assertExactKeys(value, ['frameSeq', 'invocationId', 'sentinel', 'type']);
+    if (!hasValidEnvelope(value)) {
       throw invalidMessage('cancel');
     }
     return;
@@ -305,8 +341,10 @@ function assertSyncRequest(
   maxInputBytes?: number,
 ): void {
   assertExactKeys(value, [
+    'frameSeq',
     'type',
     'invocationId',
+    'sentinel',
     'sequence',
     'requestIndex',
     'kind',
@@ -314,7 +352,7 @@ function assertSyncRequest(
     'payload',
   ]);
   if (
-    !isIdentifier(value.invocationId) ||
+    !hasValidEnvelope(value) ||
     !isTimestamp(value.sequence) ||
     !value.sequence ||
     !isTimestamp(value.requestIndex) ||
@@ -346,9 +384,16 @@ export const assertWorkerToMainMessage: AssertWorkerToMainMessage = (
     return;
   }
   if (value.type === 'console') {
-    assertExactKeys(value, ['type', 'invocationId', 'line', 'stream']);
+    assertExactKeys(value, [
+      'frameSeq',
+      'type',
+      'invocationId',
+      'sentinel',
+      'line',
+      'stream',
+    ]);
     if (
-      !isIdentifier(value.invocationId) ||
+      !hasValidEnvelope(value) ||
       (value.stream !== 'stdout' && value.stream !== 'stderr') ||
       !isBoundedText(value.line, limits?.maxConsoleOutputBytes) ||
       !value.line.endsWith('\n') ||

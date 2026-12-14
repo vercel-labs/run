@@ -50,6 +50,14 @@ import { createSignedContinuationCodec } from 'run';
       description:
         'Previous HMAC keys accepted only when verifying tokens. Default: [].',
     },
+    consumeNonce: {
+      type: '(nonce: string, expiresAtMs: number) => boolean | Promise<boolean>',
+      typeDescription:
+        '(nonce: string, expiresAtMs: number) => boolean | Promise<boolean>',
+      required: false,
+      description:
+        'Enable single-use signed tokens and require a non-empty continuationContext. Atomically record the nonce in shared storage until its Unix millisecond expiry. Return true only on first use.',
+    },
     maxAgeMs: {
       type: 'number',
       typeDescription: 'number',

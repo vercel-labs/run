@@ -412,6 +412,13 @@ import type {
                 required: false,
                 description: 'A custom continuation codec.',
               },
+              requireContinuationContext: {
+                type: 'boolean',
+                typeDescription: 'boolean',
+                required: false,
+                description:
+                  'Require a non-empty continuationContext on every invocation.',
+              },
               continuationAudience: {
                 type: 'string',
                 typeDescription: 'string',
@@ -645,6 +652,13 @@ import type {
                 required: true,
                 description: 'Encodes replay state.',
               },
+              requiresContinuationContext: {
+                type: 'boolean',
+                typeDescription: 'boolean',
+                required: false,
+                description:
+                  'If true, runners using this codec require a non-empty continuationContext.',
+              },
               decode: {
                 type: '(token: TOKEN, context?: ContinuationOperationContext) => RunContinuationState | Promise<RunContinuationState>',
                 typeDescription:
@@ -704,6 +718,14 @@ import type {
                 typeDescription: 'string | Uint8Array',
                 required: true,
                 description: 'The primary HMAC key.',
+              },
+              consumeNonce: {
+                type: '(nonce: string, expiresAtMs: number) => boolean | Promise<boolean>',
+                typeDescription:
+                  '(nonce: string, expiresAtMs: number) => boolean | Promise<boolean>',
+                required: false,
+                description:
+                  'Enable single-use, context-bound tokens. Atomically consume a nonce once in shared storage through its Unix millisecond expiry.',
               },
               verificationSecrets: {
                 type: '(string | Uint8Array)[]',

@@ -26,12 +26,26 @@ import {
   invokeHostFunction,
   raceAgainstAbort,
 } from '../host-function-invocation.js';
-import { runWithHostFunctionContext } from '../host-function-context.js';
+import {
+  exitHostFunctionContext,
+  getActiveHostFunctionContextStore,
+  runWithHostFunctionContext,
+} from '../host-function-context.js';
 import {
   assertContinuationState,
   assertContinuationTokenSize,
 } from '../continuation-validation.js';
-import { interrupt } from '../interrupt.js';
+import {
+  createScopedInterrupt,
+  getHostFunctionInterruptOwner,
+  isHostFunctionInterruptSignal,
+} from '../interrupt.js';
+import {
+  createInvocationCapability,
+  isUserThrownError,
+  isValidStrictContinuationContext,
+  markUserThrownError,
+} from './invocation-sentinel.js';
 import { normalizeOptions } from '../utils/options.js';
 import {
   hasExactKeys as hasExactOwnKeys,
@@ -71,6 +85,7 @@ import type {
   WorkerReadyMessage,
   WorkerResultMessage,
   WorkerHostFunctionRequest,
+  WorkerToMainMessage,
 } from './protocol.js';
 import { assertWorkerToMainMessage } from './protocol-validation.js';
 import {
@@ -119,12 +134,10 @@ interface ManagedWorkerRun {
   result: Promise<RunResult>;
 }
 
-interface DecodedContinuation {
-  state: unknown;
-  transaction?: ContinuationDecodeTransaction;
-}
+type DecodedContinuation =
+  | { state: unknown; transaction?: never }
+  | { transaction: ContinuationDecodeTransaction; state?: never };
 
-let invocationCounter = 0;
 let activeInvocations = 0;
 let terminatingWorkers = 0;
 let workerFactory: () => Worker = createRuntimeWorker;
@@ -204,17 +217,44 @@ async function prepareExecution(
         'Interruption resolutions require a continuation.',
       );
     }
-    return prepare(false);
+    return { ...prepare(false), resolutions: [] };
   }
   assertContinuationTokenSize(input.continuation, options.maxContinuationBytes);
-  const { state, transaction } = await decodeContinuation(
+  const decoded = await decodeContinuation(
     input,
     input.continuation,
     deadlineMs,
     options.timeoutMs,
   );
+  const { transaction } = decoded;
+  const finalize = async (operation: () => void | Promise<void>) => {
+    // Start cleanup even if the caller has already left. The race skips its
+    // callback on pre-abort, which can also happen inside the finalizer itself.
+    const pending = exitHostFunctionContext(async () => {
+      await operation();
+    });
+    if (input.abortSignal?.aborted || Date.now() >= deadlineMs) {
+      runInBackground(Promise.allSettled([pending]));
+      throw input.abortSignal?.aborted
+        ? new RunAbortedError()
+        : new RunTimeoutError(options.timeoutMs);
+    }
+    await raceContinuationOperation(
+      () => pending,
+      input.abortSignal,
+      deadlineMs,
+      options.timeoutMs,
+    );
+  };
   let commitStarted = false;
   try {
+    // Accessors on custom codec results must never be read again after validation.
+    let state: unknown;
+    try {
+      state = structuredClone(transaction ? transaction.state : decoded.state);
+    } catch {
+      throw new RunProtocolError('Continuation state could not be cloned.');
+    }
     const legacy =
       scopeHash !== originalScope &&
       isPlainRecord(state) &&
@@ -225,7 +265,11 @@ async function prepareExecution(
       legacy ? originalScope : scopeHash,
       options,
     );
-    assertContinuationResolutions(state, input, options);
+    const normalizedResolutions = assertAndNormalizeContinuationResolutions(
+      state,
+      input,
+      options,
+    );
     const execution = prepare(legacy, state);
     if (transaction !== undefined) {
       if (input.abortSignal?.aborted) {
@@ -235,12 +279,12 @@ async function prepareExecution(
         throw new RunTimeoutError(options.timeoutMs);
       }
       commitStarted = true;
-      await transaction.commit();
+      await finalize(() => transaction.commit());
     }
-    return execution;
+    return { ...execution, resolutions: normalizedResolutions };
   } catch (error) {
     if (transaction !== undefined && !commitStarted) {
-      await transaction.rollback();
+      await finalize(() => transaction.rollback());
     }
     throw error;
   }
@@ -257,7 +301,10 @@ async function decodeContinuation(
     const { decodeTransaction } = continuationCodec;
     if (decodeTransaction === undefined) {
       const state = await raceContinuationOperation(
-        context => continuationCodec.decode(token, context),
+        context =>
+          exitHostFunctionContext(() =>
+            continuationCodec.decode(token, context),
+          ),
         input.abortSignal,
         deadlineMs,
         timeoutMs,
@@ -265,13 +312,16 @@ async function decodeContinuation(
       return { state };
     }
     const transaction = await raceContinuationOperation(
-      context => decodeTransaction.call(continuationCodec, token, context),
+      context =>
+        exitHostFunctionContext(() =>
+          decodeTransaction.call(continuationCodec, token, context),
+        ),
       input.abortSignal,
       deadlineMs,
       timeoutMs,
       rollbackDiscardedTransaction,
     );
-    return { state: transaction.state, transaction };
+    return { transaction };
   } catch (error) {
     if (RunError.isInstance(error)) {
       throw error;
@@ -282,17 +332,18 @@ async function decodeContinuation(
   }
 }
 
-function assertContinuationResolutions(
+function assertAndNormalizeContinuationResolutions(
   state: RunContinuationState,
   input: InternalRunInput,
   options: NormalizedRunOptions,
-): void {
+): { interruptionId: string; value: string }[] {
   const pendingIds = new Set(
     state.ledger
       .filter(entry => entry.status === 'interrupted')
       .map(entry => entry.interruptionId),
   );
   const seen = new Set<string>();
+  const normalized: { interruptionId: string; value: string }[] = [];
   for (const resolution of input.resolutions ?? []) {
     if (
       !isPlainRecord(resolution) ||
@@ -300,22 +351,28 @@ function assertContinuationResolutions(
     ) {
       throw new RunProtocolError('An interruption resolution is malformed.');
     }
+    // Serializing the value may run user code. Bind it to the ID we checked,
+    // never to a second read from the caller's resolution object.
+    const { interruptionId, value } = resolution;
     if (
-      typeof resolution.interruptionId !== 'string' ||
-      !pendingIds.has(resolution.interruptionId) ||
-      seen.has(resolution.interruptionId)
+      typeof interruptionId !== 'string' ||
+      !pendingIds.has(interruptionId) ||
+      seen.has(interruptionId)
     ) {
       throw new RunProtocolError(
         'A resolution does not match exactly one pending interruption.',
-        { interruptionId: resolution.interruptionId },
+        { interruptionId },
       );
     }
-    toJsonPayload(
-      resolution.value,
-      options.maxHostFunctionOutputBytes,
-      `Resolution "${resolution.interruptionId}"`,
-    );
-    seen.add(resolution.interruptionId);
+    seen.add(interruptionId);
+    normalized.push({
+      interruptionId,
+      value: toJsonPayload(
+        value,
+        options.maxHostFunctionOutputBytes,
+        `Resolution "${interruptionId}"`,
+      ),
+    });
   }
   if (pendingIds.size === 0 || seen.size === 0) {
     throw new RunProtocolError(
@@ -323,65 +380,71 @@ function assertContinuationResolutions(
       { pending: pendingIds.size, received: seen.size },
     );
   }
+  return normalized;
 }
 
 async function rollbackDiscardedTransaction(
   transaction: ContinuationDecodeTransaction,
 ): Promise<void> {
-  await transaction.rollback();
+  await exitHostFunctionContext(() => transaction.rollback());
 }
 
-async function raceContinuationOperation<T>(
+function raceContinuationOperation<T>(
   operation: (context: ContinuationOperationContext) => T | Promise<T>,
   abortSignal: AbortSignal | undefined,
   deadlineMs: number,
   timeoutMs: number,
   onDiscardedResult?: (result: T) => void | Promise<void>,
 ): Promise<T> {
-  if (abortSignal?.aborted) {
-    throw new RunAbortedError();
-  }
-  const operationAbortController = new AbortController();
-  const aborted = createPromiseWithResolvers<never>();
-  const rejectOnAbort = () => {
-    operationAbortController.abort(abortSignal?.reason);
-    aborted.reject(new RunAbortedError());
-  };
-  abortSignal?.addEventListener('abort', rejectOnAbort, { once: true });
-  const remainingMs = Math.max(0, deadlineMs - Date.now());
-  const timedOut = createPromiseWithResolvers<never>();
-  const timeoutHandle = setTimeout(() => {
-    operationAbortController.abort(new RunTimeoutError(timeoutMs));
-    timedOut.reject(new RunTimeoutError(timeoutMs));
-  }, remainingMs);
-  const startOperation = async (): Promise<T> => {
-    await Promise.resolve();
-    return operation({
-      abortSignal: operationAbortController.signal,
-      deadlineMs,
-    });
-  };
-  const operationPromise = startOperation();
-  try {
-    return await Promise.race([
-      operationPromise,
-      aborted.promise,
-      timedOut.promise,
-    ]);
-  } catch (error) {
-    if (
-      operationAbortController.signal.aborted &&
-      onDiscardedResult !== undefined
-    ) {
-      runInBackground(
-        discardContinuationOperationResult(operationPromise, onDiscardedResult),
-      );
+  return exitHostFunctionContext(async () => {
+    if (abortSignal?.aborted) {
+      throw new RunAbortedError();
     }
-    throw error;
-  } finally {
-    clearTimeout(timeoutHandle);
-    abortSignal?.removeEventListener('abort', rejectOnAbort);
-  }
+    const operationAbortController = new AbortController();
+    const aborted = createPromiseWithResolvers<never>();
+    const rejectOnAbort = () => {
+      operationAbortController.abort(abortSignal?.reason);
+      aborted.reject(new RunAbortedError());
+    };
+    abortSignal?.addEventListener('abort', rejectOnAbort, { once: true });
+    const remainingMs = Math.max(0, deadlineMs - Date.now());
+    const timedOut = createPromiseWithResolvers<never>();
+    const timeoutHandle = setTimeout(() => {
+      operationAbortController.abort(new RunTimeoutError(timeoutMs));
+      timedOut.reject(new RunTimeoutError(timeoutMs));
+    }, remainingMs);
+    const startOperation = async (): Promise<T> => {
+      await Promise.resolve();
+      return operation({
+        abortSignal: operationAbortController.signal,
+        deadlineMs,
+      });
+    };
+    const operationPromise = startOperation();
+    try {
+      return await Promise.race([
+        operationPromise,
+        aborted.promise,
+        timedOut.promise,
+      ]);
+    } catch (error) {
+      if (
+        operationAbortController.signal.aborted &&
+        onDiscardedResult !== undefined
+      ) {
+        runInBackground(
+          discardContinuationOperationResult(
+            operationPromise,
+            onDiscardedResult,
+          ),
+        );
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeoutHandle);
+      abortSignal?.removeEventListener('abort', rejectOnAbort);
+    }
+  });
 }
 
 async function discardContinuationOperationResult<T>(
@@ -480,20 +543,15 @@ export async function runManaged(input: InternalRunInput): Promise<RunResult> {
       source: transformedSource,
       scopeHash,
       state: continuationState,
-    } = await prepareExecution(
-      input,
-      normalizedOptions,
-      deadlineMs,
-      sourceType === 'module',
-    );
-    const normalizedResolutions = (input.resolutions ?? []).map(resolution => ({
-      interruptionId: resolution.interruptionId,
-      value: toJsonPayload(
-        resolution.value,
-        normalizedOptions.maxHostFunctionOutputBytes,
-        `Resolution "${resolution.interruptionId}"`,
+      resolutions: normalizedResolutions,
+    } = await exitHostFunctionContext(() =>
+      prepareExecution(
+        input,
+        normalizedOptions,
+        deadlineMs,
+        sourceType === 'module',
       ),
-    }));
+    );
     if (input.abortSignal?.aborted) {
       throw new RunAbortedError();
     }
@@ -501,19 +559,21 @@ export async function runManaged(input: InternalRunInput): Promise<RunResult> {
       ...normalizedOptions,
       timeoutMs: Math.max(1, deadlineMs - Date.now()),
     };
-    const run = startWorkerRun({
-      ...input,
-      ...(continuationState === undefined ? {} : { continuationState }),
-      deadlineMs,
-      memoryReservation,
-      normalizedOptions: workerOptions,
-      originalSource: input.source,
-      resolutions: normalizedResolutions,
-      scopeHash,
-      source: transformedSource,
-      sourceType,
-      timeoutErrorMs: normalizedOptions.timeoutMs,
-    });
+    const run = exitHostFunctionContext(() =>
+      startWorkerRun({
+        ...input,
+        ...(continuationState === undefined ? {} : { continuationState }),
+        deadlineMs,
+        memoryReservation,
+        normalizedOptions: workerOptions,
+        originalSource: input.source,
+        resolutions: normalizedResolutions,
+        scopeHash,
+        source: transformedSource,
+        sourceType,
+        timeoutErrorMs: normalizedOptions.timeoutMs,
+      }),
+    );
     return await run.result;
   } finally {
     activeInvocations -= 1;
@@ -532,10 +592,13 @@ function startWorkerRun({
   source,
   sourceType,
   originalSource,
+  runnerToken,
   hostFunctions,
   hostFunctionManifest,
+  hostFunctionSnapshot,
   syncHostFunctions,
   syncHostFunctionManifest,
+  syncHostFunctionSnapshot,
   moduleLoader,
   abortSignal,
   resolutions,
@@ -557,11 +620,17 @@ function startWorkerRun({
   scopeHash: string;
   deadlineMs: number;
 }): ManagedWorkerRun {
-  invocationCounter += 1;
-  const invocationId = `run-${invocationCounter}`;
+  const capability = createInvocationCapability({
+    hostFunctions: hostFunctionSnapshot,
+    runnerToken,
+    syncHostFunctions: syncHostFunctionSnapshot,
+  });
+  const { invocationId, wireSentinel } = capability;
   const worker = workerFactory();
   let consoleBytes = 0;
-  const invocationContext = new AsyncResource('run:invocation');
+  const invocationContext = exitHostFunctionContext(
+    () => new AsyncResource('run:invocation'),
+  );
   const bindInvocationContext =
     <Args extends unknown[]>(
       handler: (...args: Args) => void,
@@ -582,6 +651,7 @@ function startWorkerRun({
   let asyncBridgeRequests = 0;
   let syncBridgeRequests = 0;
   let syncBridgeOperationInFlight = false;
+  let activeSyncRequest: { requestIndex: number; sequence: number } | undefined;
   let inFlightBridgeRequests = 0;
   let suspensionSettling = false;
   let interruptedResultPending: RunInterruptedResult | undefined;
@@ -590,7 +660,13 @@ function startWorkerRun({
   let workerIdleRequestCount = 0;
   let workerIdleResponseCount = 0;
   let bridgeResponsesSent = 0;
+  let nextHostFrameSeq = 1;
+  let expectedWorkerFrameSeq = 1;
   const seenWorkerRequestIds = new Set<string>();
+  const pendingAsyncRequests = new Set<string>();
+  const replayedLedgerIndexes = new Set<number>();
+  const appliedResolutionIds = new Set<string>();
+  const initialLedgerLength = continuationState?.ledger.length ?? 0;
   const ledger: RunLedgerEntry[] = structuredClone(
     continuationState?.ledger ?? [],
   );
@@ -608,13 +684,25 @@ function startWorkerRun({
     );
   }
   let nextResponseOrder = 1;
-  const queuedBridgeResponses = new Map<number, WorkerBridgeResponse>();
-  const determinism: RunDeterminismState = continuationState?.determinism ?? {
-    dateNowMs: Date.now(),
-    randomSeed: randomBytes(16).toString('hex'),
-  };
+  type QueuedBridgeResponse = Omit<
+    WorkerBridgeResponse,
+    'frameSeq' | 'sentinel'
+  >;
+  const queuedBridgeResponses = new Map<number, QueuedBridgeResponse>();
+  const determinism: RunDeterminismState =
+    continuationState === undefined
+      ? {
+          dateNowMs: Date.now(),
+          randomSeed: randomBytes(16).toString('hex'),
+        }
+      : structuredClone(continuationState.determinism);
   const logicalRunId =
     continuationState?.logicalRunId ?? randomBytes(16).toString('hex');
+  const nextHostEnvelope = () => {
+    const frameSeq = nextHostFrameSeq;
+    nextHostFrameSeq += 1;
+    return { frameSeq, invocationId, sentinel: wireSentinel };
+  };
   const {
     promise: result,
     reject: rejectResult,
@@ -777,11 +865,91 @@ function startWorkerRun({
       return;
     }
     resultMessage = message;
-    // An interruption cancels guest execution, but must not hide a terminal
-    // budget failure reported by the worker while suspension was settling.
-    if (isTerminalBudgetFailure(message)) {
+    // An interruption cancels guest execution, but must never hide a terminal
+    // budget or protocol failure reported by the worker while suspension was settling.
+    if (
+      isTerminalBudgetFailure(message) ||
+      (!message.success && message.error?.code === 'RUN_PROTOCOL_ERROR')
+    ) {
       failTerminal(deserializeResultError(message));
     }
+  }
+
+  function validateInboundEnvelope(message: WorkerToMainMessage): boolean {
+    if (message.invocationId !== invocationId) {
+      failTerminal(
+        new RunProtocolError(
+          `Worker message invocationId mismatch: expected ${invocationId}, received ${message.invocationId}.`,
+          {
+            expectedInvocationId: invocationId,
+            messageType: message.type,
+            receivedInvocationId: message.invocationId,
+          },
+        ),
+      );
+      return false;
+    }
+    if (message.sentinel !== wireSentinel) {
+      failTerminal(
+        new RunProtocolError('Worker message sentinel mismatch.', {
+          invocationId,
+          messageType: message.type,
+        }),
+      );
+      return false;
+    }
+    if (message.frameSeq !== expectedWorkerFrameSeq) {
+      failTerminal(
+        new RunProtocolError(
+          `Worker message frameSeq mismatch: expected ${expectedWorkerFrameSeq}, received ${message.frameSeq}.`,
+          {
+            expectedFrameSeq: expectedWorkerFrameSeq,
+            invocationId,
+            messageType: message.type,
+            receivedFrameSeq: message.frameSeq,
+          },
+        ),
+      );
+      return false;
+    }
+    expectedWorkerFrameSeq += 1;
+    if (workerReady) {
+      failTerminal(
+        new RunProtocolError(
+          `Worker sent ${message.type} after ready for invocation ${invocationId}.`,
+          { invocationId, messageType: message.type },
+        ),
+      );
+      return false;
+    }
+    return true;
+  }
+
+  function handleBridgeIdle(
+    message: Extract<WorkerToMainMessage, { type: 'bridge-idle' }>,
+  ): void {
+    if (
+      message.requestCount > totalBridgeRequests ||
+      message.responseCount > bridgeResponsesSent ||
+      message.requestCount < workerIdleRequestCount ||
+      message.responseCount < workerIdleResponseCount
+    ) {
+      failTerminal(
+        new RunProtocolError(
+          `Worker bridge-idle count mismatch: expected ${totalBridgeRequests} requests and ${bridgeResponsesSent} responses, received ${message.requestCount} requests and ${message.responseCount} responses.`,
+          {
+            expectedRequestCount: totalBridgeRequests,
+            expectedResponseCount: bridgeResponsesSent,
+            receivedRequestCount: message.requestCount,
+            receivedResponseCount: message.responseCount,
+          },
+        ),
+      );
+      return;
+    }
+    workerIdleRequestCount = message.requestCount;
+    workerIdleResponseCount = message.responseCount;
+    settleInterruptionsIfQuiescent();
   }
 
   const onMessage = bindInvocationContext((value: unknown) => {
@@ -795,21 +963,20 @@ function startWorkerRun({
       return;
     }
     const message = value;
-    if (message.invocationId !== invocationId) {
-      failTerminal(
-        new RunProtocolError(
-          `Worker message invocationId mismatch: expected ${invocationId}, received ${message.invocationId}.`,
-          {
-            expectedInvocationId: invocationId,
-            messageType: message.type,
-            receivedInvocationId: message.invocationId,
-          },
-        ),
-      );
+    if (!validateInboundEnvelope(message)) {
       return;
     }
 
     if (message.type === 'result') {
+      if (message.success && !workerStarted) {
+        failTerminal(
+          new RunProtocolError(
+            `Worker sent successful result before started for invocation ${invocationId}.`,
+            { invocationId },
+          ),
+        );
+        return;
+      }
       handleResult(message);
       return;
     }
@@ -844,33 +1011,20 @@ function startWorkerRun({
       return;
     }
 
+    if (!workerStarted) {
+      const label =
+        message.type === 'console' ? 'console output' : message.type;
+      failTerminal(
+        new RunProtocolError(
+          `Worker sent ${label} before started for invocation ${invocationId}.`,
+          { invocationId, messageType: message.type },
+        ),
+      );
+      return;
+    }
+
     if (message.type === 'bridge-idle') {
-      if (
-        message.requestCount > totalBridgeRequests ||
-        message.responseCount > bridgeResponsesSent
-      ) {
-        failTerminal(
-          new RunProtocolError(
-            `Worker bridge-idle count mismatch: expected ${totalBridgeRequests} requests and ${bridgeResponsesSent} responses, received ${message.requestCount} requests and ${message.responseCount} responses.`,
-            {
-              expectedRequestCount: totalBridgeRequests,
-              expectedResponseCount: bridgeResponsesSent,
-              receivedRequestCount: message.requestCount,
-              receivedResponseCount: message.responseCount,
-            },
-          ),
-        );
-        return;
-      }
-      workerIdleRequestCount = Math.max(
-        workerIdleRequestCount,
-        message.requestCount,
-      );
-      workerIdleResponseCount = Math.max(
-        workerIdleResponseCount,
-        message.responseCount,
-      );
-      settleInterruptionsIfQuiescent();
+      handleBridgeIdle(message);
       return;
     }
 
@@ -897,7 +1051,11 @@ function startWorkerRun({
   });
 
   const handleWorkerError = (error: Error) => {
-    if (interruptedResultPending !== undefined && resultMessage !== undefined) {
+    if (
+      !(error instanceof RunProtocolError) &&
+      interruptedResultPending !== undefined &&
+      resultMessage !== undefined
+    ) {
       terminalReached = true;
       const interruptedResult = interruptedResultPending;
       runInBackground(
@@ -928,10 +1086,10 @@ function startWorkerRun({
   }
 
   const runMessage: MainToWorkerMessage = {
+    ...nextHostEnvelope(),
     bridgeRequestAccounting,
     determinism,
     hostFunctionNamespaces: [...hostFunctionManifest.keys()],
-    invocationId,
     moduleLoader: moduleLoader !== undefined,
     options: {
       cpuTimeoutMs: normalizedOptions.cpuTimeoutMs,
@@ -987,6 +1145,7 @@ function startWorkerRun({
       return false;
     }
     seenWorkerRequestIds.add(message.requestId);
+    pendingAsyncRequests.add(message.requestId);
 
     asyncBridgeRequests += 1;
     return true;
@@ -1004,6 +1163,13 @@ function startWorkerRun({
     inFlightBridgeRequests += 1;
     try {
       if (replayEntry !== undefined) {
+        if (replayedLedgerIndexes.has(entryIndex)) {
+          throw new RunProtocolError('Duplicate continuation ledger replay.', {
+            entryIndex,
+            invocationId,
+          });
+        }
+        replayedLedgerIndexes.add(entryIndex);
         assertReplayMatches(replayEntry, message);
         if (replayEntry.status === 'fulfilled') {
           queueBridgeResponse(replayEntry.settledOrder, {
@@ -1031,12 +1197,26 @@ function startWorkerRun({
           pendingInterruptionIndexes.add(entryIndex);
           return;
         }
+        if (appliedResolutionIds.has(replayEntry.interruptionId)) {
+          throw new RunProtocolError(
+            'Duplicate continuation resolution application.',
+            {
+              interruptionId: replayEntry.interruptionId,
+              invocationId,
+            },
+          );
+        }
+        appliedResolutionIds.add(replayEntry.interruptionId);
       }
 
       const hostFunctionContext: HostFunctionContext = {
         abortSignal: invocationAbortController.signal,
         hostFunctionName: message.hostFunctionName,
-        interrupt,
+        interrupt: createScopedInterrupt(
+          capability.token,
+          invocationId,
+          message.requestId,
+        ),
         invocationId,
         logicalRunId,
         requestId: message.requestId,
@@ -1056,15 +1236,21 @@ function startWorkerRun({
         };
       }
       const outcome = await invokeHostFunction({
+        capabilityToken: capability.token,
         context: hostFunctionContext,
         hostFunctionManifest,
         hostFunctionName: message.hostFunctionName,
+        hostFunctionSnapshot: capability.hostFunctions,
         hostFunctions,
         inputJson: message.inputJson,
         maxHostFunctionInputBytes: normalizedOptions.maxHostFunctionInputBytes,
         maxHostFunctionOutputBytes:
           normalizedOptions.maxHostFunctionOutputBytes,
+        runnerToken: capability.runnerToken,
       });
+      if (terminalReached || suspensionSettling) {
+        return;
+      }
       if (outcome.status === 'interrupted') {
         const interruptionId =
           replayEntry?.status === 'interrupted'
@@ -1118,8 +1304,11 @@ function startWorkerRun({
     if (terminalReached) {
       return;
     }
-    if (error instanceof RunProtocolError) {
+    if (error instanceof RunProtocolError && !isUserThrownError(error)) {
       failTerminal(error);
+      return;
+    }
+    if (suspensionSettling) {
       return;
     }
     const serialized = serializeBridgeErrorForGuest(error, 'hostFunction');
@@ -1165,6 +1354,15 @@ function startWorkerRun({
         'A module loader must have a non-empty identity to create a continuation.',
       );
     }
+    if (
+      continuationState !== undefined &&
+      (replayedLedgerIndexes.size < initialLedgerLength ||
+        appliedResolutionIds.size !== resolutionMap.size)
+    ) {
+      throw new RunProtocolError(
+        'Continuation suspended before replaying the full host function ledger.',
+      );
+    }
   }
 
   async function handleSyncRequest(request: SyncBridgeRequest): Promise<void> {
@@ -1175,6 +1373,11 @@ function startWorkerRun({
       if (request.sequence !== syncBridgeRequests + 1) {
         throw new RunProtocolError(
           `Synchronous bridge request sequence mismatch: expected ${syncBridgeRequests + 1}, received ${request.sequence}.`,
+        );
+      }
+      if (activeSyncRequest !== undefined) {
+        throw new RunProtocolError(
+          'Overlapping synchronous bridge request is not permitted.',
         );
       }
       if (Buffer.byteLength(request.name) > 1024) {
@@ -1194,6 +1397,10 @@ function startWorkerRun({
       const replayEntry = ledger[entryIndex];
       syncBridgeRequests += 1;
       syncBridgeOperationInFlight = true;
+      activeSyncRequest = {
+        requestIndex: request.requestIndex,
+        sequence: request.sequence,
+      };
       let response;
       try {
         if (replayEntry === undefined) {
@@ -1209,18 +1416,42 @@ function startWorkerRun({
             recordSyncBridgeResponse(entryIndex, request, response);
           }
         } else {
+          if (replayedLedgerIndexes.has(entryIndex)) {
+            throw new RunProtocolError(
+              'Duplicate synchronous continuation ledger replay.',
+              { entryIndex, invocationId },
+            );
+          }
+          replayedLedgerIndexes.add(entryIndex);
           response = replaySyncBridgeResponse(request, replayEntry);
         }
       } finally {
         syncBridgeOperationInFlight = false;
       }
-      if (terminalReached) {
+      if (terminalReached || suspensionSettling) {
+        activeSyncRequest = undefined;
         return;
       }
+      if (
+        activeSyncRequest === undefined ||
+        activeSyncRequest.sequence !== request.sequence ||
+        activeSyncRequest.requestIndex !== request.requestIndex
+      ) {
+        throw new RunProtocolError(
+          'Synchronous bridge response correlation mismatch.',
+        );
+      }
+      activeSyncRequest = undefined;
       bridgeResponsesSent += 1;
+      const syncResponseMessage: MainToWorkerMessage = {
+        ...nextHostEnvelope(),
+        type: 'sync-response',
+        ...response,
+      };
       // eslint-disable-next-line unicorn/require-post-message-target-origin -- Local IPC, not a browser window.
-      worker.postMessage({ invocationId, type: 'sync-response', ...response });
+      worker.postMessage(syncResponseMessage);
     } catch (error) {
+      activeSyncRequest = undefined;
       failTerminal(
         error instanceof RunError
           ? error
@@ -1312,27 +1543,41 @@ function startWorkerRun({
     sequence: number,
     requestIndex: number,
   ) {
+    const requestId = `${invocationId}:sync-${sequence}`;
     const context: HostFunctionContext = {
       abortSignal: invocationAbortController.signal,
       hostFunctionName: getSyncBridgeHostFunctionName(kind, name),
-      interrupt,
+      interrupt: createScopedInterrupt(
+        capability.token,
+        invocationId,
+        requestId,
+      ),
       invocationId,
       logicalRunId,
-      requestId: `${invocationId}:sync-${sequence}`,
+      requestId,
       requestIndex,
+    };
+    const syncScope = {
+      capabilityToken: capability.token,
+      invocationId,
+      requestId,
+      runnerToken: capability.runnerToken,
     };
     try {
       if (kind === SyncBridgeRequestKind.HostFunction) {
         const outcome = await invokeHostFunction({
+          capabilityToken: capability.token,
           context,
           hostFunctionManifest: syncHostFunctionManifest,
           hostFunctionName: name,
+          hostFunctionSnapshot: capability.syncHostFunctions,
           hostFunctions: syncHostFunctions,
           inputJson: payload,
           maxHostFunctionInputBytes:
             normalizedOptions.maxHostFunctionInputBytes,
           maxHostFunctionOutputBytes:
             normalizedOptions.maxHostFunctionOutputBytes,
+          runnerToken: capability.runnerToken,
         });
         if (outcome.status === 'interrupted') {
           throw new RunProtocolError(
@@ -1364,24 +1609,67 @@ function startWorkerRun({
       ) {
         throw new RunProtocolError('Module loader arguments are malformed.');
       }
+      const assertSyncContext = (phase: 'entry' | 'post-await'): void => {
+        const store = getActiveHostFunctionContextStore();
+        if (
+          store === undefined ||
+          store.capabilityToken !== syncScope.capabilityToken ||
+          store.runnerToken !== syncScope.runnerToken ||
+          store.invocationId !== syncScope.invocationId ||
+          store.requestId !== syncScope.requestId ||
+          store.context !== context
+        ) {
+          throw new RunProtocolError(
+            `Module loader context isolation mismatch at ${phase}.`,
+          );
+        }
+      };
       const output = await raceAgainstAbort(
-        runWithHostFunctionContext(context, async () => {
-          if (kind === SyncBridgeRequestKind.ModuleNormalize) {
-            if (args.length !== 2) {
-              throw new RunProtocolError(
-                'Module normalize arguments are malformed.',
-              );
+        runWithHostFunctionContext(
+          context,
+          async () => {
+            assertSyncContext('entry');
+            let value: string;
+            if (kind === SyncBridgeRequestKind.ModuleNormalize) {
+              if (args.length !== 2) {
+                throw new RunProtocolError(
+                  'Module normalize arguments are malformed.',
+                );
+              }
+              const { normalize } = moduleLoader;
+              try {
+                value =
+                  normalize === undefined
+                    ? (args[0] as string)
+                    : await normalize(args[0] as string, args[1] as string);
+              } catch (userError) {
+                if (!isHostFunctionInterruptSignal(userError)) {
+                  markUserThrownError(userError);
+                }
+                throw userError;
+              }
+            } else {
+              if (args.length !== 1) {
+                throw new RunProtocolError(
+                  'Module load arguments are malformed.',
+                );
+              }
+              try {
+                value = await moduleLoader.load(args[0] as string);
+              } catch (userError) {
+                if (!isHostFunctionInterruptSignal(userError)) {
+                  markUserThrownError(userError);
+                }
+                throw userError;
+              }
             }
-            const { normalize } = moduleLoader;
-            return normalize === undefined
-              ? args[0]
-              : await normalize(args[0] as string, args[1] as string);
-          }
-          if (args.length !== 1) {
-            throw new RunProtocolError('Module load arguments are malformed.');
-          }
-          return await moduleLoader.load(args[0] as string);
-        }),
+            if (!context.abortSignal.aborted) {
+              assertSyncContext('post-await');
+            }
+            return value;
+          },
+          syncScope,
+        ),
         context.abortSignal,
       );
       if (typeof output !== 'string') {
@@ -1409,7 +1697,24 @@ function startWorkerRun({
         success: true as const,
       };
     } catch (error) {
-      if (error instanceof RunProtocolError) {
+      if (isHostFunctionInterruptSignal(error)) {
+        const owner = getHostFunctionInterruptOwner(error);
+        if (
+          owner !== undefined &&
+          owner.capabilityToken === capability.token &&
+          owner.invocationId === invocationId
+        ) {
+          throw new RunProtocolError(
+            kind === SyncBridgeRequestKind.HostFunction
+              ? 'Synchronous host functions cannot interrupt a run.'
+              : 'Module loaders cannot interrupt a run.',
+          );
+        }
+        throw new RunProtocolError(
+          'Cross-invocation interrupt attribution mismatch.',
+        );
+      }
+      if (error instanceof RunProtocolError && !isUserThrownError(error)) {
         throw error;
       }
       return {
@@ -1428,7 +1733,7 @@ function startWorkerRun({
 
   function queueBridgeResponse(
     settledOrder: number,
-    message: WorkerBridgeResponse,
+    message: QueuedBridgeResponse,
   ): void {
     if (
       queuedBridgeResponses.has(settledOrder) ||
@@ -1533,27 +1838,29 @@ function startWorkerRun({
         });
       const continuation = await raceContinuationOperation(
         context =>
-          continuationCodec.encode(
-            {
-              ...(bridgeRequestAccounting === 'attempts'
-                ? {
-                    bridgeRequestLimits: {
-                      maxBridgeRequests: normalizedOptions.maxBridgeRequests,
-                      maxHostFunctionArgumentsBytes:
-                        normalizedOptions.maxHostFunctionInputBytes,
-                    },
-                  }
-                : undefined),
-              determinism: { ...determinism },
-              ledger: structuredClone(ledger),
-              logicalRunId,
-              runtime: 'run-replay-v2',
-              scopeHash,
-              serde: 'run-js-v1',
-              source: originalSource,
-              version: 2,
-            },
-            context,
+          exitHostFunctionContext(() =>
+            continuationCodec.encode(
+              {
+                ...(bridgeRequestAccounting === 'attempts'
+                  ? {
+                      bridgeRequestLimits: {
+                        maxBridgeRequests: normalizedOptions.maxBridgeRequests,
+                        maxHostFunctionArgumentsBytes:
+                          normalizedOptions.maxHostFunctionInputBytes,
+                      },
+                    }
+                  : undefined),
+                determinism: structuredClone(determinism),
+                ledger: structuredClone(ledger),
+                logicalRunId,
+                runtime: 'run-replay-v2',
+                scopeHash,
+                serde: 'run-js-v1',
+                source: originalSource,
+                version: 2,
+              },
+              context,
+            ),
           ),
         outerAbortSignal,
         deadlineMs,
@@ -1580,21 +1887,30 @@ function startWorkerRun({
       }
       if (resultMessage === undefined) {
         // eslint-disable-next-line unicorn/require-post-message-target-origin -- Local IPC, not a browser window.
-        worker.postMessage({ invocationId, type: 'cancel' });
+        worker.postMessage({ ...nextHostEnvelope(), type: 'cancel' });
       }
     } catch (error) {
       failTerminal(error);
     }
   }
 
-  function postBridgeResponse(message: WorkerBridgeResponse): void {
-    if (terminalReached) {
+  function postBridgeResponse(message: QueuedBridgeResponse): void {
+    if (terminalReached || suspensionSettling) {
+      return;
+    }
+    if (!pendingAsyncRequests.delete(message.requestId)) {
+      failTerminal(
+        new RunProtocolError(
+          `Attempted duplicate or unknown bridge response for ${message.requestId}.`,
+          { invocationId, requestId: message.requestId },
+        ),
+      );
       return;
     }
     try {
       bridgeResponsesSent += 1;
       // eslint-disable-next-line unicorn/require-post-message-target-origin -- Local IPC, not a browser window.
-      worker.postMessage(message);
+      worker.postMessage({ ...message, ...nextHostEnvelope() });
     } catch (error) {
       failTerminal(error);
     }
@@ -1618,13 +1934,25 @@ function startWorkerRun({
       return;
     }
 
-    if (pendingInterruptionIndexes.size > 0) {
+    if (suspensionSettling) {
+      return;
+    }
+    if (
+      pendingInterruptionIndexes.size > 0 &&
+      inFlightBridgeRequests === 0 &&
+      !syncBridgeOperationInFlight &&
+      (resultMessage.success ||
+        resultMessage.error?.code === 'RUN_ABORTED' ||
+        resultMessage.error?.code === 'RUN_DETACHED_BRIDGE_REQUEST')
+    ) {
       runInBackground(settleInterruptions());
       return;
     }
     if (
       continuationState !== undefined &&
-      totalBridgeRequests < continuationState.ledger.length
+      (totalBridgeRequests < initialLedgerLength ||
+        replayedLedgerIndexes.size < initialLedgerLength ||
+        appliedResolutionIds.size !== resolutionMap.size)
     ) {
       failTerminal(
         new RunProtocolError(
@@ -1699,6 +2027,16 @@ function createContinuationScopeHash(
     options.maxContinuationBytes,
     'Continuation context',
   );
+  // Validate the normalized snapshot that is actually included in the digest,
+  // not a mutable context object before serialization or after interruption.
+  if (
+    input.requireContinuationContext &&
+    !isValidStrictContinuationContext(continuationContext)
+  ) {
+    throw new TypeError(
+      'Runner requireContinuationContext is enabled; every run() call must provide a non-empty continuationContext without undefined values.',
+    );
+  }
   const hostFunctionManifest = [...input.hostFunctionManifest.keys()]
     .toSorted()
     .flatMap(namespace =>

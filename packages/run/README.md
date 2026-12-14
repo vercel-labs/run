@@ -475,9 +475,18 @@ it does not grant approval by itself.
 
 ### Token security and storage
 
-Signed continuations are self-contained, replayable bearer tokens. They
-provide integrity, not confidentiality: source, arguments, results, errors,
-and interruption payloads are base64-encoded but not encrypted.
+By default, signed continuations are self-contained, replayable bearer tokens.
+They provide integrity, not confidentiality: source, arguments, results,
+errors, and interruption payloads are base64-encoded but not encrypted.
+
+For shared-tenant approvals, use `createSignedContinuationCodec({ secret,
+consumeNonce })`. This mode requires a non-empty `continuationContext` on every
+run. Derive it from the authenticated principal. `consumeNonce(nonce, expiresAtMs)`
+must atomically record the nonce across all servers through expiry and return
+`true` only on first use. The runner consumes it after validation and before
+execution. Regular and single-use tokens are not interchangeable, even with the
+same key. For context checks alone, set `requireContinuationContext: true` on
+`createRunner()`.
 
 For sensitive or at-most-once flows, use `createStoredContinuationCodec()`.
 Its storage contract temporarily claims a token during decode and enforces

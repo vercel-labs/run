@@ -43,7 +43,7 @@ function transition(
       return phase === 'new' ? 'started' : 'protocol';
     }
     case 'result': {
-      return phase === 'result' ? 'protocol' : 'result';
+      return phase === 'started' ? 'result' : 'protocol';
     }
     case 'budget': {
       return phase === 'result' ? 'protocol' : 'budget';
@@ -88,12 +88,28 @@ class ControlledWorker extends EventEmitter {
   readonly termination = createPromiseWithResolvers<number>();
   readonly terminate = vi.fn(() => this.termination.promise);
   readonly posted: MainToWorkerMessage[] = [];
+  private nextWorkerSeq = 1;
 
   postMessage(message: MainToWorkerMessage) {
     this.posted.push(message);
   }
 
-  send(action: Action, invocationId: string, controller: AbortController) {
+  emitEnvelope(
+    invocationId: string,
+    sentinel: string,
+    payload: Record<string, unknown>,
+  ) {
+    const frameSeq = this.nextWorkerSeq;
+    this.nextWorkerSeq += 1;
+    this.emit('message', { frameSeq, invocationId, sentinel, ...payload });
+  }
+
+  send(
+    action: Action,
+    invocationId: string,
+    sentinel: string,
+    controller: AbortController,
+  ) {
     switch (action) {
       case 'abort': {
         controller.abort();
@@ -111,21 +127,19 @@ class ControlledWorker extends EventEmitter {
         break;
       }
       case 'budget': {
-        this.emit('message', {
+        this.emitEnvelope(invocationId, sentinel, {
           error: {
             code: 'RUN_TIMEOUT',
             message: 'deadline',
             name: 'RunTimeoutError',
           },
-          invocationId,
           success: false,
           type: 'result',
         });
         break;
       }
       case 'result': {
-        this.emit('message', {
-          invocationId,
+        this.emitEnvelope(invocationId, sentinel, {
           success: true,
           type: 'result',
           valueJson: '[1]',
@@ -133,7 +147,7 @@ class ControlledWorker extends EventEmitter {
         break;
       }
       default: {
-        this.emit('message', { invocationId, type: action });
+        this.emitEnvelope(invocationId, sentinel, { type: action });
       }
     }
   }
@@ -152,23 +166,30 @@ const expected = {
 async function requestInterruption(
   worker: ControlledWorker,
   invocationId: string,
+  sentinel: string,
 ) {
-  worker.emit('message', {
+  worker.emitEnvelope(invocationId, sentinel, {
+    type: 'started',
+  });
+  worker.emitEnvelope(invocationId, sentinel, {
     hostFunctionName: 'tools.pause',
     inputJson: '[[]]',
-    invocationId,
     requestId: `${invocationId}:bridge-1`,
     requestIndex: 1,
     type: 'host-function-request',
   });
-  worker.emit('message', {
-    invocationId,
+  worker.emitEnvelope(invocationId, sentinel, {
     requestCount: 1,
     responseCount: 0,
     type: 'bridge-idle',
   });
   await setImmediate();
-  expect(worker.posted[1]).toEqual({ invocationId, type: 'cancel' });
+  expect(worker.posted[1]).toEqual({
+    frameSeq: 2,
+    invocationId,
+    sentinel,
+    type: 'cancel',
+  });
 }
 
 describe('one-shot worker lifecycle', () => {
@@ -193,7 +214,7 @@ describe('one-shot worker lifecycle', () => {
 
   for (const cancelled of [false, true]) {
     const mode = cancelled ? 'after cancellation' : 'ordinary';
-    it.each(traces(cancelled))(
+    it.each(traces(cancelled, cancelled ? 'started' : 'new'))(
       `${mode}: $actions -> $outcome`,
       async ({ actions, outcome }) => {
         setMaxWorkers(1);
@@ -233,20 +254,20 @@ describe('one-shot worker lifecycle', () => {
           if (first?.type !== 'run') {
             throw new Error('missing run message');
           }
-          const { invocationId } = first;
+          const { invocationId, sentinel } = first;
           if (cancelled) {
-            await requestInterruption(worker, invocationId);
+            await requestInterruption(worker, invocationId, sentinel);
           }
           for (const action of actions) {
             expect(worker.terminate).not.toHaveBeenCalled();
             expect(observed).not.toHaveBeenCalled();
-            worker.send(action, invocationId, controller);
+            worker.send(action, invocationId, sentinel, controller);
             await setImmediate();
           }
           expect(worker.terminate).toHaveBeenCalledTimes(1);
           // Race all late traffic, including caller abort, against blocked teardown.
           for (const action of events) {
-            worker.send(action, invocationId, controller);
+            worker.send(action, invocationId, sentinel, controller);
           }
           await setImmediate();
           expect(getRuntimeDiagnostics()).toMatchObject({

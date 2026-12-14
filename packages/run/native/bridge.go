@@ -41,6 +41,9 @@ func (w *worker) invalid(label, name, payload string) string {
 func (w *worker) syncRequest(kind int, name, payload string) response {
 	w.requests++
 	w.sequence++
+	w.mu.Lock()
+	w.issuedSync = w.sequence
+	w.mu.Unlock()
 	w.send("sync-request", fields{"sequence": w.sequence, "requestIndex": w.requests, "kind": kind, "name": wireString(name), "payload": wireString(payload)})
 	m := w.receive(true)
 	w.responses++
@@ -164,8 +167,16 @@ func (w *worker) hostCall(p, n, _, argc, argv uint32) uint32 {
 		return 0
 	}
 	w.requests++
-	id := fmt.Sprintf("%s:bridge-%d", w.InvocationID, w.requests-w.sequence)
+	bridgeNum := w.requests - w.sequence
+	id := fmt.Sprintf("%s:bridge-%d", w.InvocationID, bridgeNum)
+	if _, exists := w.pending[id]; exists {
+		w.fatal = protocol()
+		panic(w.fatal)
+	}
 	w.pending[id] = deferred{w.ptr(uint32(out)), w.ptr(uint32(out + 4))}
+	w.mu.Lock()
+	w.issuedBridge = bridgeNum
+	w.mu.Unlock()
 	w.send("host-function-request", fields{"hostFunctionName": wireString(name), "inputJson": wireString(input), "requestId": id, "requestIndex": w.requests})
 	return uint32(promise)
 }

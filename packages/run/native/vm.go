@@ -32,9 +32,8 @@ type vm struct {
 type prewarmed struct {
 	cache    wazero.CompilationCache
 	runtime  wazero.Runtime
-	module   api.Module
+	owner    *runtimeOwner
 	memLimit int
-	active   **worker
 }
 
 func (p *prewarmed) close() {
@@ -56,8 +55,90 @@ func memoryLimitPages(memoryLimitBytes int) uint32 {
 	return uint32((memoryLimitBytes + maxFrame + (8 << 20) + 65535) >> 16)
 }
 
+// Each runtime registers one set of callbacks before it has an invocation.
+// Wazero supplies the calling module and the context of the guest call, so an
+// old callback cannot dispatch through a different runtime's active worker.
+type runtimeOwner struct {
+	module api.Module
+	active *worker
+}
+
+type invokingWorkerKey struct{}
+
+func (o *runtimeOwner) bind(w *worker) {
+	if o == nil || o.module == nil || o.active != nil {
+		panic(protocol())
+	}
+	o.active = w
+	w.module = o.module
+	w.context = context.WithValue(w.ctx, invokingWorkerKey{}, w)
+}
+
+func (o *runtimeOwner) release(w *worker) {
+	o.active = nil
+	o.module = nil // One-shot: a used instance cannot be claimed again.
+	w.module = nil
+	w.context = nil
+}
+
+func (o *runtimeOwner) current(ctx context.Context, mod api.Module) *worker {
+	w, _ := ctx.Value(invokingWorkerKey{}).(*worker)
+	if w == nil || o.active != w || mod == nil || o.module != mod || w.module != mod {
+		// Wazero turns a host panic into a trap; preserve the protocol failure.
+		problem := protocol()
+		if w != nil {
+			w.fatal = problem
+		} else if o.active != nil {
+			o.active.fatal = problem
+		}
+		panic(problem)
+	}
+	return w
+}
+
+func instantiateGuest(ctx context.Context, r wazero.Runtime) (*runtimeOwner, error) {
+	if _, err := wasi_snapshot_preview1.Instantiate(ctx, r); err != nil {
+		return nil, err
+	}
+	o := &runtimeOwner{}
+	if _, err := r.NewHostModuleBuilder("env").
+		NewFunctionBuilder().WithFunc(func(ctx context.Context, mod api.Module, _, _ uint32) uint32 {
+		o.current(ctx, mod)
+		return 0
+	}).Export("host_get_timezone_offset").
+		NewFunctionBuilder().WithFunc(func(ctx context.Context, mod api.Module) uint32 {
+		o.current(ctx, mod).check()
+		return 0
+	}).Export("host_interrupt").
+		NewFunctionBuilder().WithFunc(func(ctx context.Context, mod api.Module, _, _, _ uint32) {
+		o.current(ctx, mod)
+	}).Export("host_promise_rejection").
+		NewFunctionBuilder().WithFunc(func(ctx context.Context, mod api.Module, base, name uint32) uint32 {
+		return o.current(ctx, mod).normalize(base, name)
+	}).Export("host_module_normalize").
+		NewFunctionBuilder().WithFunc(func(ctx context.Context, mod api.Module, name, outLen uint32) uint32 {
+		return o.current(ctx, mod).load(name, outLen)
+	}).Export("host_module_load").
+		NewFunctionBuilder().WithFunc(func(ctx context.Context, mod api.Module, p, n, thisArg, argc, argv uint32) uint32 {
+		return o.current(ctx, mod).hostCall(p, n, thisArg, argc, argv)
+	}).Export("host_call").
+		Instantiate(ctx); err != nil {
+		return nil, err
+	}
+	compiled, err := r.CompileModule(ctx, quickJS)
+	if err != nil {
+		return nil, err
+	}
+	// No inherited environment, descriptors, arguments or filesystem access.
+	// The embedded snapshot already ran _initialize and qjs_init.
+	o.module, err = r.InstantiateModule(ctx, compiled, wazero.NewModuleConfig().WithStartFunctions())
+	if err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+
 func instantiatePrewarmed(ctx context.Context, cache wazero.CompilationCache) (*prewarmed, error) {
-	var active *worker
 	cfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(memoryLimitPages(defaultMemoryLimitBytes)).
 		WithCloseOnContextDone(true).
@@ -72,24 +153,7 @@ func instantiatePrewarmed(ctx context.Context, cache wazero.CompilationCache) (*
 			_ = r.Close(ctx)
 		}
 	}()
-	if _, err := wasi_snapshot_preview1.Instantiate(ctx, r); err != nil {
-		return nil, err
-	}
-	if _, err := r.NewHostModuleBuilder("env").
-		NewFunctionBuilder().WithFunc(func(uint32, uint32) uint32 { return 0 }).Export("host_get_timezone_offset").
-		NewFunctionBuilder().WithFunc(func() uint32 { active.check(); return 0 }).Export("host_interrupt").
-		NewFunctionBuilder().WithFunc(func(uint32, uint32, uint32) {}).Export("host_promise_rejection").
-		NewFunctionBuilder().WithFunc(func(base, name uint32) uint32 { return active.normalize(base, name) }).Export("host_module_normalize").
-		NewFunctionBuilder().WithFunc(func(name, outLen uint32) uint32 { return active.load(name, outLen) }).Export("host_module_load").
-		NewFunctionBuilder().WithFunc(func(p, n, thisArg, argc, argv uint32) uint32 { return active.hostCall(p, n, thisArg, argc, argv) }).Export("host_call").
-		Instantiate(ctx); err != nil {
-		return nil, err
-	}
-	compiled, err := r.CompileModule(ctx, quickJS)
-	if err != nil {
-		return nil, err
-	}
-	mod, err := r.InstantiateModule(ctx, compiled, wazero.NewModuleConfig().WithStartFunctions())
+	owner, err := instantiateGuest(ctx, r)
 	if err != nil {
 		return nil, err
 	}
@@ -97,9 +161,8 @@ func instantiatePrewarmed(ctx context.Context, cache wazero.CompilationCache) (*
 	return &prewarmed{
 		cache:    cache,
 		runtime:  r,
-		module:   mod,
+		owner:    owner,
 		memLimit: defaultMemoryLimitBytes,
-		active:   &active,
 	}, nil
 }
 
@@ -134,7 +197,6 @@ func must(err error) {
 }
 
 func (w *worker) configureVM() {
-	w.context = w.ctx
 	w.call("qjs_set_memory_limit", uint64(w.Options.MemoryLimitBytes))
 	w.call("qjs_set_max_stack_size", uint64(min(512<<10, w.Options.MaxStackSizeBytes)))
 	w.call("qjs_set_interrupt_handler", 1)
@@ -143,27 +205,6 @@ func (w *worker) configureVM() {
 	}
 	w.global = w.handle("qjs_get_global")
 	w.undefined = w.handle("qjs_get_undefined")
-}
-
-func (w *worker) init(r wazero.Runtime) {
-	ctx := w.ctx
-	_, err := wasi_snapshot_preview1.Instantiate(ctx, r)
-	must(err)
-	_, err = r.NewHostModuleBuilder("env").
-		NewFunctionBuilder().WithFunc(func(uint32, uint32) uint32 { return 0 }).Export("host_get_timezone_offset").
-		NewFunctionBuilder().WithFunc(func() uint32 { w.check(); return 0 }).Export("host_interrupt").
-		NewFunctionBuilder().WithFunc(func(uint32, uint32, uint32) {}).Export("host_promise_rejection").
-		NewFunctionBuilder().WithFunc(w.normalize).Export("host_module_normalize").
-		NewFunctionBuilder().WithFunc(w.load).Export("host_module_load").
-		NewFunctionBuilder().WithFunc(w.hostCall).Export("host_call").Instantiate(ctx)
-	must(err)
-	compiled, err := r.CompileModule(ctx, quickJS)
-	must(err)
-	// No inherited environment, descriptors, arguments or filesystem access.
-	// The embedded module is pre-initialized via snapshot: skip _initialize and qjs_init.
-	w.module, err = r.InstantiateModule(ctx, compiled, wazero.NewModuleConfig().WithStartFunctions())
-	must(err)
-	w.configureVM()
 }
 
 // Traps unwind to run(), never to a host-visible stack trace. Re-entering the

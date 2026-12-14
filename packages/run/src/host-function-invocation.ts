@@ -1,8 +1,20 @@
 import { Buffer } from 'node:buffer';
 import { once } from 'node:events';
-import { RunHostFunctionError } from './errors.js';
-import { runWithHostFunctionContext } from './host-function-context.js';
-import { isHostFunctionInterruptSignal } from './interrupt.js';
+import { RunHostFunctionError, RunProtocolError } from './errors.js';
+import {
+  getActiveHostFunctionContextStore,
+  runWithHostFunctionContext,
+} from './host-function-context.js';
+import type { HostFunctionExecutionScope } from './host-function-context.js';
+import {
+  getHostFunctionInterruptOwner,
+  isHostFunctionInterruptSignal,
+} from './interrupt.js';
+import { markUserThrownError } from './runtime/invocation-sentinel.js';
+import type {
+  HostFunctionSnapshot,
+  InvokableHostFunction,
+} from './runtime/invocation-sentinel.js';
 import type {
   HostFunctionContext,
   HostFunctionManifest,
@@ -13,8 +25,6 @@ import { parseJsonPayload, toJsonPayload } from './utils/serialization.js';
 export type HostFunctionInvocationOutcome =
   | { status: 'fulfilled'; valueJson: string }
   | { status: 'interrupted'; payloadJson: string };
-
-type InvokableHostFunction = (...args: unknown[]) => unknown | Promise<unknown>;
 
 const abortReason = (abortSignal: AbortSignal): unknown =>
   abortSignal.reason ??
@@ -77,6 +87,7 @@ const resolveHostFunction = (
   hostFunctions: HostFunctions,
   hostFunctionManifest: HostFunctionManifest,
   hostFunctionName: string,
+  hostFunctionSnapshot?: HostFunctionSnapshot,
 ): InvokableHostFunction => {
   const separator = hostFunctionName.indexOf('.');
   if (separator <= 0 || separator === hostFunctionName.length - 1) {
@@ -87,6 +98,14 @@ const resolveHostFunction = (
   const functionName = hostFunctionName.slice(separator + 1);
   if (hostFunctionManifest.get(groupName)?.has(functionName) !== true) {
     throw unknownHostFunctionError(hostFunctionManifest, hostFunctionName);
+  }
+
+  if (hostFunctionSnapshot !== undefined) {
+    const snapped = hostFunctionSnapshot.get(hostFunctionName);
+    if (snapped === undefined) {
+      throw unknownHostFunctionError(hostFunctionManifest, hostFunctionName);
+    }
+    return snapped;
   }
 
   const groupDescriptor = Object.getOwnPropertyDescriptor(
@@ -124,12 +143,35 @@ const resolveHostFunction = (
   return hostFunction as InvokableHostFunction;
 };
 
+const assertActiveContextMatches = (
+  context: HostFunctionContext,
+  scope: HostFunctionExecutionScope,
+  phase: 'entry' | 'post-await',
+): void => {
+  const store = getActiveHostFunctionContextStore();
+  if (
+    store === undefined ||
+    store.capabilityToken !== scope.capabilityToken ||
+    store.runnerToken !== scope.runnerToken ||
+    store.invocationId !== scope.invocationId ||
+    store.requestId !== scope.requestId ||
+    store.context !== context
+  ) {
+    throw new RunProtocolError(
+      `Host function context isolation mismatch at ${phase}.`,
+    );
+  }
+};
+
 export const invokeHostFunction = async ({
   hostFunctionName,
   inputJson,
   hostFunctionManifest,
   hostFunctions,
+  hostFunctionSnapshot,
   context,
+  capabilityToken,
+  runnerToken,
   maxHostFunctionInputBytes,
   maxHostFunctionOutputBytes,
 }: {
@@ -137,7 +179,10 @@ export const invokeHostFunction = async ({
   inputJson: string;
   hostFunctionManifest: HostFunctionManifest;
   hostFunctions: HostFunctions;
+  hostFunctionSnapshot?: HostFunctionSnapshot;
   context: HostFunctionContext;
+  capabilityToken?: symbol;
+  runnerToken?: symbol;
   maxHostFunctionInputBytes: number;
   maxHostFunctionOutputBytes: number;
 }): Promise<HostFunctionInvocationOutcome> => {
@@ -147,6 +192,7 @@ export const invokeHostFunction = async ({
     hostFunctions,
     hostFunctionManifest,
     hostFunctionName,
+    hostFunctionSnapshot,
   );
   assertPayloadSize(
     inputJson,
@@ -164,9 +210,33 @@ export const invokeHostFunction = async ({
     );
   }
 
+  const scope: HostFunctionExecutionScope = {
+    capabilityToken: capabilityToken ?? Symbol('run.invocation'),
+    invocationId: context.invocationId,
+    requestId: context.requestId,
+    runnerToken: runnerToken ?? Symbol('run.runner'),
+  };
+
   try {
-    const operation = runWithHostFunctionContext(context, () =>
-      hostFunction(...args),
+    const operation = runWithHostFunctionContext(
+      context,
+      async () => {
+        throwIfAborted(context.abortSignal);
+        assertActiveContextMatches(context, scope, 'entry');
+        let value: unknown;
+        try {
+          value = await hostFunction(...args);
+        } catch (userError) {
+          if (!isHostFunctionInterruptSignal(userError)) {
+            markUserThrownError(userError);
+          }
+          throw userError;
+        }
+        throwIfAborted(context.abortSignal);
+        assertActiveContextMatches(context, scope, 'post-await');
+        return value;
+      },
+      scope,
     );
     const output = await raceAgainstAbort(operation, context.abortSignal);
     return {
@@ -179,6 +249,21 @@ export const invokeHostFunction = async ({
     };
   } catch (error) {
     if (isHostFunctionInterruptSignal(error)) {
+      const owner = getHostFunctionInterruptOwner(error);
+      if (
+        owner === undefined ||
+        owner.capabilityToken !== scope.capabilityToken ||
+        owner.invocationId !== scope.invocationId
+      ) {
+        throw new RunProtocolError(
+          'Cross-invocation interrupt attribution mismatch.',
+        );
+      }
+      if (owner.requestId !== scope.requestId) {
+        throw new RunHostFunctionError(
+          'Interrupt signal belongs to a different host function request within this invocation.',
+        );
+      }
       const payloadJson = toJsonPayload(
         error.payload,
         maxHostFunctionOutputBytes,

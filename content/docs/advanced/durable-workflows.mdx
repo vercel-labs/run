@@ -49,6 +49,7 @@ The example creates the runner inside the step that uses it:
 export const createOrderRunner = () =>
   createRunner({
     continuationAudience: 'durable-order-automation-v1',
+    requireContinuationContext: true,
     continuationCodec: createSignedContinuationCodec({
       secret: process.env.RUN_CONTINUATION_SECRET!,
       maxAgeMs: 30 * 24 * 60 * 60 * 1000,

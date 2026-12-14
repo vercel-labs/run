@@ -808,44 +808,65 @@ describe('TS <-> Go wire protocol static parity', () => {
     expect(tsAcceptedTypes).toEqual(goEmittedTypes);
 
     // Runtime check: a valid sample of every Go-emitted message passes assertWorkerToMainMessage.
+    const sampleSentinel = '0123456789abcdef0123456789abcdef';
     const validSamples: readonly unknown[] = [
-      { invocationId: 'inv-1', type: 'started' },
       {
+        frameSeq: 1,
+        invocationId: 'inv-1',
+        sentinel: sampleSentinel,
+        type: 'started',
+      },
+      {
+        frameSeq: 2,
         invocationId: 'inv-1',
         line: 'hello\n',
+        sentinel: sampleSentinel,
         stream: 'stdout',
         type: 'console',
       },
       {
+        frameSeq: 3,
         hostFunctionName: 'tools.ping',
         inputJson: '[]',
         invocationId: 'inv-1',
         requestId: 'inv-1:bridge-1',
         requestIndex: 1,
+        sentinel: sampleSentinel,
         type: 'host-function-request',
       },
       {
+        frameSeq: 4,
         invocationId: 'inv-1',
         kind: 1,
         name: 'tools.syncPing',
         payload: '[]',
         requestIndex: 1,
+        sentinel: sampleSentinel,
         sequence: 1,
         type: 'sync-request',
       },
       {
+        frameSeq: 5,
         invocationId: 'inv-1',
         requestCount: 1,
         responseCount: 1,
+        sentinel: sampleSentinel,
         type: 'bridge-idle',
       },
       {
+        frameSeq: 6,
         invocationId: 'inv-1',
+        sentinel: sampleSentinel,
         success: true,
         type: 'result',
         valueJson: 'null',
       },
-      { invocationId: 'inv-1', type: 'ready' },
+      {
+        frameSeq: 7,
+        invocationId: 'inv-1',
+        sentinel: sampleSentinel,
+        type: 'ready',
+      },
     ];
     expect(validSamples).toHaveLength(goEmittedTypes.length);
     for (const sample of validSamples) {

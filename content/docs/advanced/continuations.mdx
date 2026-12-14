@@ -195,9 +195,45 @@ const runner = createRunner({
 New tokens are signed with `secret`. Values in `verificationSecrets` are used
 only to verify older tokens during a key rotation.
 
-Signed tokens expire after one hour by default. They can be replayed until they
-expire, so the host must still prevent a decision from being submitted more
-times than the application permits.
+Signed tokens expire after one hour by default. A secret alone authenticates a
+token; it does not identify the caller or prevent repeated submissions.
+
+### Single-use signed approvals
+
+For multi-tenant approvals, configure `consumeNonce` and pass a
+`continuationContext` derived from the authenticated request on **every** run,
+including resumes. Never take the tenant ID from an untrusted request body.
+
+```ts
+const runner = createRunner({
+  continuationAudience: 'message-approval-v1',
+  continuationCodec: createSignedContinuationCodec({
+    secret: process.env.RUN_CONTINUATION_SECRET!,
+    consumeNonce: (nonce, expiresAtMs) =>
+      approvalStore.insertIfAbsent(nonce, expiresAtMs),
+  }),
+});
+
+await runner.run({
+  ...input,
+  continuationContext: { tenantId: session.tenantId, userId: session.userId },
+});
+```
+
+Implement `insertIfAbsent` as one atomic operation shared by all servers that
+can accept the token. Return `true` only for the first insertion and retain the
+record through the token's expiry (in Unix milliseconds). A separate read
+followed by a write is not atomic.
+
+The runner checks the scope and resolutions before consuming the nonce. A
+mismatch leaves the token usable by the correct caller. A duplicate or store
+failure prevents execution. Once consumed, the token cannot be retried, even
+if the invocation later fails or times out. Keep external effects idempotent.
+
+Single-use tokens use a separate signing domain: they cannot be resumed by a
+regular signed codec with the same key, or vice versa. Finish existing workflows
+with the codec that issued them. If you only need to require a context, set
+`requireContinuationContext: true` on `createRunner()`.
 
 ## Storage
 

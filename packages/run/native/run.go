@@ -36,13 +36,12 @@ func (w *worker) run() (value string, problem *failure) {
 		}
 	}()
 
+	var owner *runtimeOwner
 	if w.warmed != nil && w.Options.MemoryLimitBytes == w.warmed.memLimit {
 		if !w.fastExit {
 			defer w.warmed.close()
 		}
-		*w.warmed.active = w
-		w.module = w.warmed.module
-		w.configureVM()
+		owner = w.warmed.owner
 	} else {
 		var config wazero.RuntimeConfig
 		if w.interpret {
@@ -75,8 +74,13 @@ func (w *worker) run() (value string, problem *failure) {
 		if !w.fastExit {
 			defer r.Close(context.Background())
 		}
-		w.init(r)
+		var err error
+		owner, err = instantiateGuest(w.ctx, r)
+		must(err)
 	}
+	owner.bind(w)
+	defer owner.release(w)
+	w.configureVM()
 
 	det := w.handle("qjs_new_object")
 	w.set(det, "dateNowMs", w.number(w.Determinism.DateNowMs))
@@ -254,7 +258,14 @@ func (w *worker) console(callback string, argc, argv uint32) {
 	if callback == "console.error" {
 		stream = "stderr"
 	}
-	envelope := len(encode(fields{"type": "console", "invocationId": w.InvocationID, "stream": stream, "line": ""}))
+	envelope := len(encode(fields{
+		"frameSeq":     w.nextOutSeq(),
+		"invocationId": w.InvocationID,
+		"line":         "",
+		"sentinel":     w.Sentinel,
+		"stream":       stream,
+		"type":         "console",
+	}))
 	if !stringFitsFrame(envelope, outLine) {
 		w.consoleBudget = 0
 		return

@@ -804,21 +804,32 @@ function resolveReadyCacheDir(executable: string): string | undefined {
 // Pristine, never-used one-shot jailed processes that pre-load the AOT cache
 // and instantiate the Wizer snapshot while waiting on stdin for a single job.
 // They are never reused after handling an invocation.
+type StandbyState = 'warming' | 'claimed' | 'discarded';
+
 interface StandbyEntry {
-  alive: boolean;
+  claimedBySentinel: string | undefined;
   closed: Promise<number>;
+  earlyStdoutBytes: number;
   idleTimer: ReturnType<typeof setTimeout>;
-  onEarlyStdout: () => void;
+  onClose: (code: number | null) => void;
+  onEarlyStdout: (chunk: Buffer) => void;
   onError: () => void;
   onStderrData: (chunk: Buffer) => void;
+  onStderrError: () => void;
   onStdinError: () => void;
+  onStdoutError: () => void;
   proc: ChildProcess;
   resolveClosed: (code: number) => void;
+  readonly standbyId: symbol;
+  state: StandbyState;
   stderrBytes: number;
   stderrChunks: Buffer[];
+  stdinBytesWritten: number;
+  readonly usedSeatbelt: boolean;
 }
 
 const standbyPools = new Map<string, StandbyEntry[]>();
+const claimedChildren = new WeakSet<ChildProcess>();
 
 /** @internal */
 export function getStandbyWorkerCount(): number {
@@ -856,8 +867,11 @@ function ensureExitCleanup(): void {
     precompileProcs = new Set();
     for (const pool of standbyPools.values()) {
       for (const entry of pool) {
-        clearTimeout(entry.idleTimer);
-        killChildProcess(entry.proc);
+        if (entry.state === 'warming') {
+          entry.state = 'discarded';
+          clearTimeout(entry.idleTimer);
+          killChildProcess(entry.proc);
+        }
       }
       pool.length = 0;
     }
@@ -929,10 +943,10 @@ function stopBackgroundWorker(proc: ChildProcess): void {
 }
 
 function discardStandby(executable: string, entry: StandbyEntry): void {
-  if (!entry.alive) {
+  if (entry.state !== 'warming') {
     return;
   }
-  entry.alive = false;
+  entry.state = 'discarded';
   clearTimeout(entry.idleTimer);
   removeStandbyEntry(executable, entry);
   stopBackgroundWorker(entry.proc);
@@ -955,7 +969,7 @@ function discardStandbyPool(executable: string): void {
     return;
   }
   while (pool.length > 0) {
-    const [entry] = pool;
+    const entry = pool.pop();
     if (entry) {
       discardStandby(executable, entry);
     }
@@ -983,6 +997,9 @@ function invalidateCache(executable: string, removeCorruptDir = false): void {
 
 function spawnStandby(executable: string, cacheDir: string): void {
   ensureExitCleanup();
+  const usedSeatbelt =
+    process.platform === 'darwin' &&
+    (!darwinNestedSeatbelt || process.env.RUN_REQUIRE_SANDBOX === '1');
   let proc: ChildProcess;
   try {
     proc = spawnRunner(executable, { cacheDir, mode: 'run' });
@@ -992,13 +1009,35 @@ function spawnStandby(executable: string, cacheDir: string): void {
   const { promise: closed, resolve: resolveClosed } =
     createPromiseWithResolvers<number>();
   const entry: StandbyEntry = {
-    alive: true,
+    claimedBySentinel: undefined,
     closed,
+    earlyStdoutBytes: 0,
     idleTimer: setTimeout(
       () => discardStandby(executable, entry),
       STANDBY_IDLE_MS,
     ),
-    onEarlyStdout: () => discardStandby(executable, entry),
+    onClose: code => {
+      if (entry.state !== 'warming') {
+        return;
+      }
+      entry.state = 'discarded';
+      clearTimeout(entry.idleTimer);
+      removeStandbyEntry(executable, entry);
+      if (
+        !darwinNestedSeatbelt &&
+        isDarwinNestedSeatbeltFailure(
+          code,
+          Buffer.concat(entry.stderrChunks).toString('utf8'),
+        )
+      ) {
+        activateDarwinNestedSeatbeltFallback(executable);
+      }
+      resolveClosed(code ?? -1);
+    },
+    onEarlyStdout: (chunk: Buffer) => {
+      entry.earlyStdoutBytes += chunk.length;
+      discardStandby(executable, entry);
+    },
     onError: () => discardStandby(executable, entry),
     onStderrData: (chunk: Buffer) => {
       if (entry.stderrBytes >= MAX_LAUNCH_STDERR_BYTES) {
@@ -1011,31 +1050,25 @@ function spawnStandby(executable: string, cacheDir: string): void {
       entry.stderrChunks.push(slice);
       entry.stderrBytes += slice.length;
     },
+    onStderrError: () => {
+      // Diagnostic-only stream.
+    },
     onStdinError: () => discardStandby(executable, entry),
+    onStdoutError: () => discardStandby(executable, entry),
     proc,
     resolveClosed,
+    standbyId: Symbol('run.standby-worker'),
+    state: 'warming',
     stderrBytes: 0,
     stderrChunks: [],
+    stdinBytesWritten: 0,
+    usedSeatbelt,
   };
   entry.idleTimer.unref();
   // Register process error/close handlers before touching stdio streams so
   // EMFILE/ENFILE spawns (where Node leaves stdio null) cannot throw unhandled.
   proc.on('error', entry.onError);
-  proc.once('close', code => {
-    entry.alive = false;
-    clearTimeout(entry.idleTimer);
-    removeStandbyEntry(executable, entry);
-    if (
-      !darwinNestedSeatbelt &&
-      isDarwinNestedSeatbeltFailure(
-        code,
-        Buffer.concat(entry.stderrChunks).toString('utf8'),
-      )
-    ) {
-      activateDarwinNestedSeatbeltFallback(executable);
-    }
-    resolveClosed(code ?? -1);
-  });
+  proc.once('close', entry.onClose);
   if (!proc.stdin || !proc.stdout || !proc.stderr) {
     // Failed spawn (e.g. EMFILE/ENFILE) leaves stdio null and proc.pid
     // undefined; mark dead without signaling PID 0.
@@ -1049,10 +1082,9 @@ function spawnStandby(executable: string, cacheDir: string): void {
 
   proc.stdin.on('error', entry.onStdinError);
   proc.stdout.once('data', entry.onEarlyStdout);
+  proc.stdout.on('error', entry.onStdoutError);
   proc.stderr.on('data', entry.onStderrData);
-  proc.stderr.on('error', () => {
-    // Diagnostic-only stream.
-  });
+  proc.stderr.on('error', entry.onStderrError);
 
   let pool = standbyPools.get(executable);
   if (!pool) {
@@ -1263,33 +1295,69 @@ function startBackgroundPrecompile(executable: string): void {
   }
 }
 
-function claimStandby(executable: string): StandbyEntry | undefined {
+function isClaimableStandby(entry: StandbyEntry): boolean {
+  const requireSeatbelt =
+    process.platform === 'darwin' && process.env.RUN_REQUIRE_SANDBOX === '1';
+  if (
+    entry.state !== 'warming' ||
+    entry.claimedBySentinel !== undefined ||
+    entry.earlyStdoutBytes !== 0 ||
+    entry.stdinBytesWritten !== 0 ||
+    (requireSeatbelt && !entry.usedSeatbelt) ||
+    claimedChildren.has(entry.proc)
+  ) {
+    return false;
+  }
+  return (
+    typeof entry.proc.pid === 'number' &&
+    entry.proc.pid > 0 &&
+    entry.proc.exitCode === null &&
+    entry.proc.signalCode === null &&
+    entry.proc.stdin !== null &&
+    !entry.proc.stdin.destroyed &&
+    entry.proc.stdout !== null &&
+    !entry.proc.stdout.readableEnded &&
+    entry.proc.stderr !== null
+  );
+}
+
+function claimStandby(
+  executable: string,
+  sentinel: string,
+): StandbyEntry | undefined {
   const pool = standbyPools.get(executable);
   if (!pool) {
     return undefined;
   }
   while (pool.length > 0) {
     const entry = pool.shift();
+    if (!entry) {
+      continue;
+    }
     if (
-      entry &&
-      entry.alive &&
-      entry.proc.exitCode === null &&
-      entry.proc.signalCode === null &&
+      isClaimableStandby(entry) &&
       entry.proc.stdin &&
       entry.proc.stdout &&
       entry.proc.stderr
     ) {
+      entry.state = 'claimed';
+      entry.claimedBySentinel = sentinel;
+      claimedChildren.add(entry.proc);
       clearTimeout(entry.idleTimer);
+      entry.proc.off('close', entry.onClose);
       entry.proc.off('error', entry.onError);
       entry.proc.stdin.off('error', entry.onStdinError);
       entry.proc.stdout.off('data', entry.onEarlyStdout);
+      entry.proc.stdout.off('error', entry.onStdoutError);
       entry.proc.stderr.off('data', entry.onStderrData);
+      entry.proc.stderr.off('error', entry.onStderrError);
       entry.proc.ref();
       refStream(entry.proc.stdin);
       refStream(entry.proc.stdout);
       refStream(entry.proc.stderr);
       return entry;
     }
+    discardStandby(executable, entry);
   }
   return undefined;
 }
@@ -1301,6 +1369,10 @@ export function createRuntimeWorker(): RuntimeWorker {
   let limits: FrameLimits;
   let reader: FrameReader;
   let child: ChildProcess | undefined;
+  let boundInvocationId: string | undefined;
+  let boundSentinel: string | undefined;
+  let expectedHostSeq = 1;
+  let expectedWorkerSeq = 1;
   let closed = Promise.resolve(0);
   let stopping = false;
   let launchFailed = false;
@@ -1310,7 +1382,9 @@ export function createRuntimeWorker(): RuntimeWorker {
   let activeExecutable = '';
   let lastRunFrame: Buffer | undefined;
   let retriedNestedSeatbelt = false;
-  const retryRef: { start: ((runFrame: Buffer) => void) | undefined } = {
+  const retryRef: {
+    start: ((runFrame: Buffer, sentinel: string) => void) | undefined;
+  } = {
     start: undefined,
   };
   let stderrChunks: Buffer[] = [];
@@ -1358,6 +1432,7 @@ export function createRuntimeWorker(): RuntimeWorker {
       if (
         !retriedNestedSeatbelt &&
         lastRunFrame !== undefined &&
+        boundSentinel !== undefined &&
         isDarwinNestedSeatbeltFailure(closeCode, stderrText)
       ) {
         if (activateDarwinNestedSeatbeltFallback(activeExecutable)) {
@@ -1370,8 +1445,12 @@ export function createRuntimeWorker(): RuntimeWorker {
           stderrChunks = [];
           stderrBytes = 0;
           child = undefined;
+          queuedFrames.length = 0;
+          queueHead = 0;
+          drainingFrames = false;
+          expectedWorkerSeq = 1;
           try {
-            retryRef.start?.(lastRunFrame);
+            retryRef.start?.(lastRunFrame, boundSentinel);
           } catch (error) {
             launchFailure(
               sanitizeDiagnostic(
@@ -1403,6 +1482,31 @@ export function createRuntimeWorker(): RuntimeWorker {
       fail();
       return;
     }
+    if (
+      typeof message !== 'object' ||
+      message === null ||
+      Array.isArray(message)
+    ) {
+      fail();
+      return;
+    }
+    const envelope = message as {
+      frameSeq?: unknown;
+      invocationId?: unknown;
+      sentinel?: unknown;
+      type?: unknown;
+    };
+    if (
+      boundInvocationId === undefined ||
+      boundSentinel === undefined ||
+      envelope.invocationId !== boundInvocationId ||
+      envelope.sentinel !== boundSentinel ||
+      envelope.frameSeq !== expectedWorkerSeq
+    ) {
+      fail();
+      return;
+    }
+    expectedWorkerSeq += 1;
     if (!receivedFrame) {
       receivedFrame = true;
       lastRunFrame = undefined;
@@ -1417,7 +1521,11 @@ export function createRuntimeWorker(): RuntimeWorker {
       stderrChunks = [];
       stderrBytes = 0;
     }
-    ready = (message as { type?: unknown } | null)?.type === 'ready';
+    ready = envelope.type === 'ready';
+    if (ready && pendingQueuedCount() > 0) {
+      fail();
+      return;
+    }
     events.emit('message', message);
   }
 
@@ -1524,31 +1632,33 @@ export function createRuntimeWorker(): RuntimeWorker {
     });
     proc.stdout.on('data', (chunk: Buffer) => {
       try {
-        let deliveredNow = false;
-        for (const message of reader.read(chunk)) {
-          if (stopping) {
-            return;
-          }
-          // Deliver the first frame immediately when idle; yield a turn between
-          // coalesced frames so async host-call handlers observe each message
-          // before subsequent frames (matching MessagePort semantics).
-          if (!deliveredNow && !drainingFrames && pendingQueuedCount() === 0) {
-            deliveredNow = true;
-            deliverFrame(message);
-          } else {
-            queuedFrames.push(message);
-            if (
-              !stdoutPaused &&
-              pendingQueuedCount() >= FRAME_QUEUE_HIGH_WATER
-            ) {
-              stdoutPaused = true;
-              proc.stdout?.pause();
-            }
-            if (!drainingFrames) {
-              drainingFrames = true;
-              setImmediate(drainFrameQueue);
-            }
-          }
+        const frames = [...reader.read(chunk)];
+        if (frames.length === 0 || stopping) {
+          return;
+        }
+        const deliverFirstNow = !drainingFrames && pendingQueuedCount() === 0;
+        const startIndex = deliverFirstNow ? 1 : 0;
+        // Enqueue any trailing frames BEFORE delivering frames[0] so that if
+        // frames[0] is 'ready', deliverFrame sees pendingQueuedCount() > 0 and
+        // fails closed instead of letting synchronous termination drop them.
+        for (let i = startIndex; i < frames.length; i += 1) {
+          queuedFrames.push(frames[i]);
+        }
+        if (deliverFirstNow) {
+          deliverFrame(frames[0]);
+        }
+        if (stopping) {
+          queuedFrames.length = 0;
+          queueHead = 0;
+          return;
+        }
+        if (!stdoutPaused && pendingQueuedCount() >= FRAME_QUEUE_HIGH_WATER) {
+          stdoutPaused = true;
+          proc.stdout?.pause();
+        }
+        if (pendingQueuedCount() > 0 && !drainingFrames) {
+          drainingFrames = true;
+          setImmediate(drainFrameQueue);
         }
       } catch {
         fail();
@@ -1569,23 +1679,23 @@ export function createRuntimeWorker(): RuntimeWorker {
 
   async function startAfterReclaim(draining: Promise<number[]>) {
     await draining;
-    if (!stopping && lastRunFrame) {
+    if (!stopping && lastRunFrame && boundSentinel) {
       try {
-        retryRef.start?.(lastRunFrame);
+        retryRef.start?.(lastRunFrame, boundSentinel);
       } catch {
         launchFailure(undefined, false);
       }
     }
   }
 
-  function start(runFrame: Buffer) {
+  function start(runFrame: Buffer, sentinel: string) {
     lastRunFrame = runFrame;
     const executable = runnerPath();
     activeExecutable = executable;
     const cacheDir = resolveReadyCacheDir(executable);
     // Transfer a pristine process directly into the foreground reservation.
     // Only a fresh spawn needs to wait for a displaced warm process to close.
-    const standby = cacheDir ? claimStandby(executable) : undefined;
+    const standby = cacheDir ? claimStandby(executable, sentinel) : undefined;
     if (backgroundWorkerCount() > 0) {
       const budget = getStandbyWorkerBudget();
       if (standby) {
@@ -1601,13 +1711,22 @@ export function createRuntimeWorker(): RuntimeWorker {
     if (cacheDir) {
       usedCache = true;
       if (standby) {
-        ({ stderrChunks } = standby);
+        stderrChunks = standby.stderrChunks.map(chunk => Buffer.from(chunk));
         ({ stderrBytes } = standby);
-        wireProcess(standby.proc, standby.closed).stdin?.write(runFrame);
+        standby.stdinBytesWritten += runFrame.length;
+        wireProcess(
+          standby.proc,
+          standby.closed,
+          standby.resolveClosed,
+        ).stdin?.write(runFrame);
         setImmediate(() => replenishStandby(executable, cacheDir));
         return;
       }
       const proc = spawnRunner(executable, { cacheDir, mode: 'run' });
+      if (claimedChildren.has(proc)) {
+        throw invalidFrame();
+      }
+      claimedChildren.add(proc);
       const { promise, resolve } = createPromiseWithResolvers<number>();
       wireProcess(proc, promise, resolve).stdin?.write(runFrame);
       setImmediate(() => replenishStandby(executable, cacheDir));
@@ -1619,6 +1738,10 @@ export function createRuntimeWorker(): RuntimeWorker {
     // building the persistent AOT cache in the background for subsequent calls.
     usedCache = false;
     const proc = spawnRunner(executable, { mode: 'interpret' });
+    if (claimedChildren.has(proc)) {
+      throw invalidFrame();
+    }
+    claimedChildren.add(proc);
     const { promise, resolve } = createPromiseWithResolvers<number>();
     wireProcess(proc, promise, resolve).stdin?.write(runFrame);
     setImmediate(() => {
@@ -1636,9 +1759,18 @@ export function createRuntimeWorker(): RuntimeWorker {
         throw invalidFrame();
       }
       if (message.type === 'run') {
-        if (child || lastRunFrame) {
+        if (
+          child ||
+          lastRunFrame ||
+          boundInvocationId !== undefined ||
+          boundSentinel !== undefined ||
+          message.frameSeq !== 1
+        ) {
           throw invalidFrame();
         }
+        boundInvocationId = message.invocationId;
+        boundSentinel = message.sentinel;
+        expectedHostSeq = 2;
         limits = message.options;
         reader = new FrameReader(limits);
         const { source, ...run } = message;
@@ -1647,12 +1779,19 @@ export function createRuntimeWorker(): RuntimeWorker {
           wrappedSource:
             message.sourceType === 'module' ? source : wrapUserCode(source),
         });
-        start(frame);
+        start(frame, boundSentinel);
         return;
       }
-      if (!child || ready) {
+      if (
+        !child ||
+        ready ||
+        message.invocationId !== boundInvocationId ||
+        message.sentinel !== boundSentinel ||
+        message.frameSeq !== expectedHostSeq
+      ) {
         throw invalidFrame();
       }
+      expectedHostSeq += 1;
       const frame = encodeFrame(message);
       if ((child.stdin?.writableLength ?? 0) + frame.length > MAX_FRAME) {
         throw new RunBridgeLimitError(
