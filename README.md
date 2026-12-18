@@ -57,16 +57,25 @@ should use Vercel Sandbox.
 ## Runtime requirements
 
 The package ships native executables for Linux, Windows and macOS on x64 and
-arm64. Linux requires `/usr/bin/bwrap` (Bubblewrap with `--disable-userns`),
-unprivileged user/network namespaces, and stacks outer + inner seccomp-bpf
-filters with W^X enforcement; if jail setup fails, execution fails closed.
-macOS confines workers via `/usr/bin/sandbox-exec` (Seatbelt) and in-process
-rlimits (`PT_DENY_ATTACH`), automatically inheriting an outer Seatbelt sandbox
-when nested unless `RUN_REQUIRE_SANDBOX=1` is set. Windows confines workers
-via a 0-capability AppContainer, Job Object, Process Mitigation Policies, and
-post-AOT ACG W^X enforcement. Set `RUN_STANDBY_WORKERS=0` to disable pre-warmed
-one-shot standby processes (default `4`, max `8`). Do not treat process-level
-containment as equivalent to VM-level isolation for hostile multi-tenancy.
+arm64. On Linux, workers run inside `/usr/bin/bwrap` (Bubblewrap with
+`--disable-userns`, unprivileged user/network/PID namespaces) with stacked
+outer + inner `seccomp(TSYNC)` filters and W^X enforcement when available; on
+environments without `/usr/bin/bwrap` or user namespaces (such as AWS Lambda
+and restricted containers), workers automatically use the built-in `--jail`
+mode (`PR_SET_PDEATHSIG`, `PR_SET_DUMPABLE=0`, `setsid`, `chdir("/")`,
+rlimits, opportunistic Landlock LSM on kernel >= 5.13, and stacked outer +
+inner `seccomp(TSYNC)` with W^X enforcement) unless `RUN_REQUIRE_BWRAP=1` is
+set. If jail setup fails, execution fails closed. macOS confines workers via
+`/usr/bin/sandbox-exec` (Seatbelt) and in-process rlimits (`PT_DENY_ATTACH`),
+automatically inheriting an outer Seatbelt sandbox when nested unless
+`RUN_REQUIRE_SANDBOX=1` is set. Windows confines workers via a 0-capability
+AppContainer, Job Object, Process Mitigation Policies, and post-AOT ACG W^X
+enforcement. Call `await warmup()` during serverless init (e.g., AWS Lambda
+Init) to precompile the AOT cache ahead of the first request. Set
+`RUN_STANDBY_WORKERS=0` to disable pre-warmed one-shot standby processes
+(default `4` on servers, `1` on Lambda > 512 MB, `0` on Lambda <= 512 MB, max
+`8`). Do not treat process-level containment as equivalent to VM-level
+isolation for hostile multi-tenancy.
 
 Keep the installed package alongside bundled server code, or copy the matching
 `dist/bin/run-<platform>-<arch>` executable (`.exe` on Windows) into `../bin`

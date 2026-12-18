@@ -15,11 +15,21 @@ repeating already invoked host functions.
 ## Runtime requirements
 
 The package ships native executables for Linux, Windows and macOS on x64 and
-arm64. Linux requires `/usr/bin/bwrap` (Bubblewrap with `--disable-userns`)
-and permission to create user and network namespaces. If jail setup fails,
-execution fails; there is no unjailed Linux fallback. Windows and macOS run a
-separate process without the Linux jail. Do not use those paths as equivalent
-isolation for mutually untrusted tenants.
+arm64. On Linux, workers run inside `/usr/bin/bwrap` (Bubblewrap with
+`--disable-userns` and unprivileged namespaces) with stacked outer + inner
+`seccomp(TSYNC)` and W^X enforcement when available; on environments without
+`/usr/bin/bwrap` or user namespaces (such as AWS Lambda), workers automatically
+use the built-in `--jail` mode (`PR_SET_PDEATHSIG`, `PR_SET_DUMPABLE=0`,
+`setsid`, `chdir("/")`, rlimits, opportunistic Landlock LSM, and stacked outer
+and inner `seccomp(TSYNC)` with W^X enforcement) unless `RUN_REQUIRE_BWRAP=1` is
+set. macOS confines workers via `/usr/bin/sandbox-exec` (Seatbelt) and
+in-process rlimits (`PT_DENY_ATTACH`), automatically inheriting an outer
+Seatbelt sandbox when nested unless `RUN_REQUIRE_SANDBOX=1` is set. Windows
+confines workers via a 0-capability AppContainer, Job Object, Process
+Mitigation Policies, and post-AOT ACG W^X enforcement. Call `await warmup()`
+during AWS Lambda Init to precompile the AOT cache ahead of the first request.
+Do not treat process-level containment as equivalent to VM-level isolation for
+hostile multi-tenancy.
 
 Keep the installed package alongside bundled server code, or copy the matching
 `dist/bin/run-<platform>-<arch>` executable (`.exe` on Windows) into `../bin`

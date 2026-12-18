@@ -10,6 +10,8 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -506,16 +508,30 @@ func serve(r io.Reader, out io.Writer, cfg serveConfig) error {
 func main() {
 	cfg := serveConfig{sandboxed: true, fastExit: true, enforceOneShot: true}
 	args := os.Args[1:]
+	linuxSelfJail := false
 	if len(args) >= 1 && args[0] == "--jail" {
-		os.Exit(runWindowsJail(args[1:]))
+		if runtime.GOOS == "windows" {
+			os.Exit(runWindowsJail(args[1:]))
+		}
+		if runtime.GOOS != "linux" {
+			os.Exit(2)
+		}
+		linuxSelfJail = true
+		args = args[1:]
 	}
+	mode := "run"
+	precompileDir := ""
 	switch len(args) {
 	case 0:
 	case 1:
 		switch args[0] {
 		case "--interpret":
+			mode = "interpret"
 			cfg.interpret = true
 		case "--source-digest":
+			if linuxSelfJail {
+				os.Exit(2)
+			}
 			fmt.Println(sourceDigest)
 			return
 		default:
@@ -524,11 +540,8 @@ func main() {
 	case 2:
 		switch args[0] {
 		case "--precompile":
-			if err := precompile(args[1]); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
-			}
-			return
+			mode = "precompile"
+			precompileDir = args[1]
 		case "--cache":
 			cfg.cacheDir = args[1]
 		default:
@@ -536,6 +549,36 @@ func main() {
 		}
 	default:
 		os.Exit(2)
+	}
+	if linuxSelfJail {
+		targetDir := cfg.cacheDir
+		if mode == "precompile" {
+			targetDir = precompileDir
+		}
+		if targetDir != "" {
+			absDir, err := filepath.Abs(targetDir)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			if mode == "precompile" {
+				precompileDir = absDir
+			} else {
+				cfg.cacheDir = absDir
+			}
+			targetDir = absDir
+		}
+		if err := prepareLinuxSelfJail(mode, targetDir); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	if mode == "precompile" {
+		if err := precompile(precompileDir); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 	// Reduce GC overhead for short-lived one-shot invocations.
 	debug.SetGCPercent(400)
