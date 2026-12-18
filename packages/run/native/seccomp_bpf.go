@@ -20,6 +20,7 @@ const (
 
 	auditArchX8664   = 0xc000003e // AUDIT_ARCH_X86_64
 	auditArchAArch64 = 0xc00000b7 // AUDIT_ARCH_AARCH64
+	x32SyscallBit    = 0x40000000 // __X32_SYSCALL_BIT on x86_64
 )
 
 // Explicit Linux amd64 syscall numbers, cross-checked at compile time against
@@ -122,7 +123,9 @@ type seccompArchSpec struct {
 	auditArch   uint32
 	sysMmap     uint32
 	sysMprotect uint32
+	rejectX32   bool
 	allowed     []uint32
+	outerDenied []uint32
 }
 
 func seccompSpecAMD64() seccompArchSpec {
@@ -131,6 +134,15 @@ func seccompSpecAMD64() seccompArchSpec {
 		auditArch:   auditArchX8664,
 		sysMmap:     amd64SysMmap,
 		sysMprotect: amd64SysMprotect,
+		rejectX32:   true,
+		// Matches OUTER_DENY_SYSCALLS.x64 plus execve(59), kill(62), and execveat(322)
+		// because the Go self-jail runs post-execve inside main().
+		outerDenied: []uint32{
+			29, 30, 41, 42, 43, 44, 45, 46, 47, 49, 50, 53, 54, 55, 59, 62, 64, 68,
+			101, 103, 155, 161, 165, 166, 167, 168, 169, 175, 176, 246, 248, 249,
+			250, 272, 288, 298, 308, 310, 311, 313, 319, 320, 321, 322, 323, 425,
+			426, 427,
+		},
 		allowed: []uint32{
 			// Pipe I/O (no open/openat/creat/socket/execve).
 			amd64SysRead,
@@ -183,6 +195,14 @@ func seccompSpecARM64() seccompArchSpec {
 		auditArch:   auditArchAArch64,
 		sysMmap:     arm64SysMmap,
 		sysMprotect: arm64SysMprotect,
+		// Matches OUTER_DENY_SYSCALLS.arm64 plus kill(129), execve(221), and execveat(281)
+		// because the Go self-jail runs post-execve inside main().
+		outerDenied: []uint32{
+			39, 40, 41, 51, 97, 104, 105, 106, 116, 117, 129, 142, 186, 190, 194,
+			196, 198, 199, 200, 201, 202, 203, 206, 207, 208, 209, 211, 212, 217,
+			218, 219, 221, 224, 225, 241, 242, 268, 270, 271, 273, 279, 280, 281,
+			282, 294, 425, 426, 427,
+		},
 		allowed: []uint32{
 			// Pipe I/O (no openat/socket/execve).
 			arm64SysRead,
@@ -266,6 +286,54 @@ func buildSeccompProgramForSpec(spec seccompArchSpec) []sockFilter {
 	prog = append(prog,
 		sockFilter{code: bpfRET | bpfK, k: seccompRetEperm},
 		sockFilter{code: bpfRET | bpfK, k: seccompRetAllow},
+	)
+	return prog
+}
+
+// buildOuterSeccompProgramForSpec builds the startup denylist installed by
+// --jail on Linux environments without Bubblewrap (such as AWS Lambda).
+// It blocks networking, execve/execveat, kill, ptrace, namespaces, mounts,
+// bpf, io_uring, memfd_create, keyrings, and x32 syscalls before precompile
+// or runtime prewarming; hardenProcess() then stacks the stricter inner
+// allowlist + W^X filter on top before any guest JS executes.
+func buildOuterSeccompProgramForSpec(spec seccompArchSpec) []sockFilter {
+	denied := spec.outerDenied
+	if len(denied) > 250 {
+		panic("outer seccomp denylist exceeds BPF jump range")
+	}
+	extra := 0
+	if spec.rejectX32 {
+		extra = 2
+	}
+	prog := make([]sockFilter, 0, 4+extra+len(denied)+2)
+	// 1. Validate architecture, kill on mismatch.
+	prog = append(prog,
+		sockFilter{code: bpfLD | bpfW | bpfABS, k: 4},
+		sockFilter{code: bpfJMP | bpfJEQ | bpfK, jt: 1, jf: 0, k: spec.auditArch},
+		sockFilter{code: bpfRET | bpfK, k: seccompRetKillProcess},
+		// 2. Load syscall number.
+		sockFilter{code: bpfLD | bpfW | bpfABS, k: 0},
+	)
+	// 3. On x86_64 kernels with CONFIG_X86_X32_ABI=y, reject bit 30 syscalls.
+	if spec.rejectX32 {
+		prog = append(prog,
+			sockFilter{code: bpfJMP | bpfJSET | bpfK, jt: 0, jf: 1, k: x32SyscallBit},
+			sockFilter{code: bpfRET | bpfK, k: seccompRetKillProcess},
+		)
+	}
+	// 4. Deny dangerous syscalls with EPERM.
+	n := len(denied)
+	for i, nr := range denied {
+		prog = append(prog, sockFilter{
+			code: bpfJMP | bpfJEQ | bpfK,
+			jt:   uint8(n - i),
+			jf:   0,
+			k:    nr,
+		})
+	}
+	prog = append(prog,
+		sockFilter{code: bpfRET | bpfK, k: seccompRetAllow},
+		sockFilter{code: bpfRET | bpfK, k: seccompRetEperm},
 	)
 	return prog
 }

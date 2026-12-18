@@ -7,6 +7,7 @@ import type {
   InvokableHostFunction,
 } from './runtime/invocation-sentinel.js';
 import { runManaged } from './runtime/manager.js';
+import { warmup as warmupRuntime } from './runtime/process-worker.js';
 import type {
   ContinuationCodec,
   HostFunctionManifest,
@@ -364,3 +365,9 @@ export const run = async <OUTPUT = unknown>(
   }
   return await defaultRunner.runner.run<OUTPUT>(input);
 };
+
+/**
+ * Precompiles the native QuickJS AOT cache and primes standby worker(s) ahead
+ * of the first invocation. Ideal for AWS Lambda / serverless init phases.
+ */
+export const warmup = (): Promise<void> => warmupRuntime();

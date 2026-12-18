@@ -49,3 +49,72 @@ func TestSeccompEnforcesAllowlistAndWX(t *testing.T) {
 		t.Fatalf("seccomp helper failed: %v\n%s", err, out)
 	}
 }
+
+func TestLinuxSelfJailSubprocessHelper(t *testing.T) {
+	mode := os.Getenv("RUN_TEST_LINUX_JAIL_MODE")
+	if mode == "" {
+		return
+	}
+	cacheDir := os.Getenv("RUN_TEST_LINUX_JAIL_CACHE")
+	if err := prepareLinuxSelfJail(mode, cacheDir); err != nil {
+		t.Fatalf("prepareLinuxSelfJail(%q) failed: %v", mode, err)
+	}
+	wd, err := os.Getwd()
+	if err != nil || wd != "/" {
+		t.Fatalf("expected cwd /, got %q (%v)", wd, err)
+	}
+	// Outer seccomp must deny socket creation and kill immediately.
+	if _, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0); !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("expected EPERM on socket under outer seccomp, got %v", err)
+	}
+	if err := syscall.Kill(os.Getpid(), 0); !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("expected EPERM on kill under outer seccomp, got %v", err)
+	}
+	if mode == "run" && cacheDir != "" {
+		// Reading an existing file inside cacheDir must succeed before inner seccomp.
+		if data, err := os.ReadFile(cacheDir + "/marker"); err != nil || string(data) != "ok" {
+			t.Fatalf("expected read of cacheDir/marker to succeed, got %q (%v)", string(data), err)
+		}
+		// Writing into cacheDir must fail (RLIMIT_FSIZE=0 and/or Landlock read-only).
+		if err := os.WriteFile(cacheDir+"/evil", []byte("x"), 0o600); err == nil {
+			t.Fatal("expected write into read-only cacheDir to fail")
+		}
+	}
+	// Stacking the inner seccomp allowlist + W^X filter on top must succeed.
+	if err := hardenProcess(); err != nil {
+		t.Fatalf("stacked hardenProcess failed: %v", err)
+	}
+	if _, err := os.Open("/etc/hosts"); !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("expected EPERM on open after stacked hardenProcess, got %v", err)
+	}
+	if _, err := syscall.Mmap(-1, 0, 4096, syscall.PROT_READ|syscall.PROT_EXEC, syscall.MAP_PRIVATE|syscall.MAP_ANONYMOUS); !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("expected EPERM on PROT_EXEC mmap after stacked hardenProcess, got %v", err)
+	}
+}
+
+func TestLinuxSelfJailEnforcement(t *testing.T) {
+	t.Run("interpret", func(t *testing.T) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestLinuxSelfJailSubprocessHelper$")
+		cmd.Env = append(os.Environ(), "RUN_TEST_LINUX_JAIL_MODE=interpret")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("linux self-jail interpret helper failed: %v\n%s", err, out)
+		}
+	})
+
+	t.Run("readonly-cache", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(dir+"/marker", []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^TestLinuxSelfJailSubprocessHelper$")
+		cmd.Env = append(os.Environ(),
+			"RUN_TEST_LINUX_JAIL_MODE=run",
+			"RUN_TEST_LINUX_JAIL_CACHE="+dir,
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("linux self-jail cache helper failed: %v\n%s", err, out)
+		}
+	})
+}

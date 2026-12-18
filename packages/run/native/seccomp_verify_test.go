@@ -436,3 +436,71 @@ func TestSeccompBPFRequiredSyscallsAllowed(t *testing.T) {
 		})
 	}
 }
+
+func TestOuterSeccompBPFVerification(t *testing.T) {
+	for _, spec := range allSeccompSpecs() {
+		t.Run(spec.name, func(t *testing.T) {
+			prog := buildOuterSeccompProgramForSpec(spec)
+			if err := verifySeccompProgramStatic(prog); err != nil {
+				t.Fatalf("static verification failed: %v", err)
+			}
+
+			// Architecture guard in instructions 0..2 kills on mismatch.
+			for _, badArch := range []uint32{0x40000003, 0, 0xffffffff} {
+				got, err := evalSeccompBPF(prog, seccompData{nr: 0, arch: badArch})
+				if err != nil {
+					t.Fatalf("badArch 0x%x: eval failed: %v", badArch, err)
+				}
+				if got != seccompRetKillProcess {
+					t.Fatalf("badArch 0x%x: got 0x%x, want KILL_PROCESS (0x%x)", badArch, got, seccompRetKillProcess)
+				}
+			}
+
+			// On x86_64, x32 ABI syscalls (bit 30 set) must be killed.
+			if spec.rejectX32 {
+				for _, nr := range []uint32{0, 41, 59, 321, 425} {
+					got, err := evalSeccompBPF(prog, seccompData{
+						nr:   nr | x32SyscallBit,
+						arch: spec.auditArch,
+					})
+					if err != nil {
+						t.Fatalf("x32 nr %d: eval failed: %v", nr, err)
+					}
+					if got != seccompRetKillProcess {
+						t.Fatalf("x32 nr %d: got 0x%x, want KILL_PROCESS", nr, got)
+					}
+				}
+			}
+
+			// Verify no duplicates and every outerDenied syscall returns EPERM.
+			seen := make(map[uint32]bool, len(spec.outerDenied))
+			for _, nr := range spec.outerDenied {
+				if seen[nr] {
+					t.Fatalf("duplicate outerDenied syscall %d", nr)
+				}
+				seen[nr] = true
+				got, err := evalSeccompBPF(prog, seccompData{nr: nr, arch: spec.auditArch})
+				if err != nil {
+					t.Fatalf("outerDenied %d: eval failed: %v", nr, err)
+				}
+				if got != seccompRetEperm {
+					t.Fatalf("outerDenied %d: got 0x%x, want EPERM", nr, got)
+				}
+			}
+
+			// Startup syscalls (read, write, mmap, close) must be allowed by outer filter.
+			for _, nr := range spec.allowed {
+				if seen[nr] {
+					t.Fatalf("allowed steady-state syscall %d is unexpectedly in outerDenied", nr)
+				}
+				got, err := evalSeccompBPF(prog, seccompData{nr: nr, arch: spec.auditArch})
+				if err != nil {
+					t.Fatalf("startup syscall %d: eval failed: %v", nr, err)
+				}
+				if got != seccompRetAllow {
+					t.Fatalf("startup syscall %d: got 0x%x, want ALLOW", nr, got)
+				}
+			}
+		})
+	}
+}

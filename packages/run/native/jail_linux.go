@@ -1,0 +1,173 @@
+//go:build linux && (amd64 || arm64)
+
+package main
+
+import (
+	"encoding/binary"
+	"fmt"
+	"os"
+	"syscall"
+	"unsafe"
+)
+
+const (
+	// Landlock LSM syscall numbers are identical on linux/amd64 and linux/arm64.
+	sysLandlockCreateRuleset = 444
+	sysLandlockAddRule       = 445
+	sysLandlockRestrictSelf  = 446
+
+	landlockCreateRulesetVersion = 1 << 0
+	landlockRulePathBeneath      = 1
+
+	// Landlock ABI v1 filesystem access rights (bits 0..12).
+	landlockAccessFSExecute    = uint64(1) << 0
+	landlockAccessFSWriteFile  = uint64(1) << 1
+	landlockAccessFSReadFile   = uint64(1) << 2
+	landlockAccessFSReadDir    = uint64(1) << 3
+	landlockAccessFSRemoveDir  = uint64(1) << 4
+	landlockAccessFSRemoveFile = uint64(1) << 5
+	landlockAccessFSMakeChar   = uint64(1) << 6
+	landlockAccessFSMakeDir    = uint64(1) << 7
+	landlockAccessFSMakeReg    = uint64(1) << 8
+	landlockAccessFSMakeSock   = uint64(1) << 9
+	landlockAccessFSMakeFifo   = uint64(1) << 10
+	landlockAccessFSMakeBlock  = uint64(1) << 11
+	landlockAccessFSMakeSym    = uint64(1) << 12
+	landlockAccessFSTruncate   = uint64(1) << 14 // ABI v3
+
+	landlockHandledV1 = (uint64(1) << 13) - 1
+
+	precompileMaxFileSize = 64 << 20
+)
+
+// applyLinuxLandlock opportunistically enforces Linux Landlock LSM filesystem
+// containment across all Go OS threads (zero privileges or namespaces needed).
+// On kernels < 5.13 or kernels with Landlock disabled (ENOSYS/EOPNOTSUPP), it
+// returns nil cleanly while stacked outer+inner seccomp(TSYNC) still enforces
+// syscall and W^X isolation.
+func applyLinuxLandlock(mode, absCacheDir string) error {
+	abi, _, errno := syscall.Syscall(
+		sysLandlockCreateRuleset,
+		0,
+		0,
+		landlockCreateRulesetVersion,
+	)
+	if errno == syscall.ENOSYS || errno == syscall.EOPNOTSUPP {
+		return nil
+	}
+	if errno != 0 {
+		return fmt.Errorf("landlock version query: %w", errno)
+	}
+	if abi < 1 {
+		return nil
+	}
+
+	handled := landlockHandledV1
+	if abi >= 3 {
+		handled |= landlockAccessFSTruncate
+	}
+
+	var rulesetAttr [8]byte
+	binary.LittleEndian.PutUint64(rulesetAttr[0:8], handled)
+	rulesetFd, _, errno := syscall.Syscall(
+		sysLandlockCreateRuleset,
+		uintptr(unsafe.Pointer(&rulesetAttr[0])),
+		uintptr(len(rulesetAttr)),
+		0,
+	)
+	if errno != 0 {
+		return fmt.Errorf("landlock_create_ruleset: %w", errno)
+	}
+	defer syscall.Close(int(rulesetFd))
+
+	if absCacheDir != "" && (mode == "run" || mode == "precompile") {
+		var allowed uint64
+		if mode == "precompile" {
+			allowed = landlockAccessFSReadFile |
+				landlockAccessFSReadDir |
+				landlockAccessFSWriteFile |
+				landlockAccessFSMakeDir |
+				landlockAccessFSMakeReg |
+				landlockAccessFSRemoveFile |
+				landlockAccessFSRemoveDir
+			if abi >= 3 {
+				allowed |= landlockAccessFSTruncate
+			}
+		} else {
+			allowed = landlockAccessFSReadFile | landlockAccessFSReadDir
+		}
+
+		dirFd, err := syscall.Open(absCacheDir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			return fmt.Errorf("landlock open cache dir: %w", err)
+		}
+		// struct landlock_path_beneath_attr is __attribute__((packed)):
+		// 8-byte little-endian allowed_access + 4-byte little-endian parent_fd (12 bytes total).
+		var pathBeneath [12]byte
+		binary.LittleEndian.PutUint64(pathBeneath[0:8], allowed)
+		binary.LittleEndian.PutUint32(pathBeneath[8:12], uint32(dirFd))
+		_, _, addErr := syscall.Syscall6(
+			sysLandlockAddRule,
+			rulesetFd,
+			landlockRulePathBeneath,
+			uintptr(unsafe.Pointer(&pathBeneath[0])),
+			0,
+			0,
+			0,
+		)
+		_ = syscall.Close(dirFd)
+		if addErr != 0 {
+			return fmt.Errorf("landlock_add_rule: %w", addErr)
+		}
+	}
+
+	if _, _, errno := syscall.AllThreadsSyscall(sysLandlockRestrictSelf, rulesetFd, 0, 0); errno != 0 {
+		return fmt.Errorf("landlock_restrict_self: %w", errno)
+	}
+	return nil
+}
+
+// prepareLinuxSelfJail applies unprivileged Linux process containment for
+// environments without Bubblewrap or user namespaces (such as AWS Lambda and
+// restricted containers). It runs at process startup before precompiling or
+// loading the AOT cache; hardenProcess() then stacks the stricter inner
+// syscall allowlist + W^X filter before any untrusted guest JS executes.
+func prepareLinuxSelfJail(mode, absCacheDir string) error {
+	ppid := os.Getppid()
+	if _, _, errno := syscall.AllThreadsSyscall(syscall.SYS_PRCTL, prSetPdeathsig, uintptr(syscall.SIGKILL), 0); errno != 0 {
+		return fmt.Errorf("prctl(PR_SET_PDEATHSIG): %w", errno)
+	}
+	// Close the fork/exec race: if our parent already exited before PDEATHSIG
+	// was armed, abort immediately instead of running orphaned.
+	if os.Getppid() != ppid {
+		return fmt.Errorf("parent process exited before self-jail armed")
+	}
+	if _, _, errno := syscall.AllThreadsSyscall(syscall.SYS_PRCTL, prSetDumpable, 0, 0); errno != 0 {
+		return fmt.Errorf("prctl(PR_SET_DUMPABLE): %w", errno)
+	}
+	// Detach from any controlling terminal/session (best-effort if already leader).
+	_, _ = syscall.Setsid()
+	if err := syscall.Chdir("/"); err != nil {
+		return fmt.Errorf("chdir(/): %w", err)
+	}
+	syscall.Umask(0o077)
+
+	if err := syscall.Setrlimit(syscall.RLIMIT_CORE, &syscall.Rlimit{Cur: 0, Max: 0}); err != nil {
+		return fmt.Errorf("setrlimit CORE: %w", err)
+	}
+	maxFileSize := uint64(0)
+	if mode == "precompile" {
+		maxFileSize = precompileMaxFileSize
+	}
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: maxFileSize, Max: maxFileSize}); err != nil {
+		return fmt.Errorf("setrlimit FSIZE: %w", err)
+	}
+
+	if _, _, errno := syscall.AllThreadsSyscall(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0); errno != 0 {
+		return fmt.Errorf("prctl(PR_SET_NO_NEW_PRIVS): %w", errno)
+	}
+	if err := applyLinuxLandlock(mode, absCacheDir); err != nil {
+		return err
+	}
+	return installSeccompTSYNC(buildOuterSeccompProgram())
+}

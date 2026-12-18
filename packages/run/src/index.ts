@@ -17,7 +17,7 @@ export {
   type SignedContinuationCodecOptions,
   type StoredContinuation,
 } from './continuation-codec.js';
-export { createRunner, run } from './run.js';
+export { createRunner, run, warmup } from './run.js';
 export { getHostFunctionContext } from './host-function-context.js';
 export { isRunInterruptedResult } from './is-interrupted.js';
 export { setMaxWorkers } from './runtime/max-workers.js';
