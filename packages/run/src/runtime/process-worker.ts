@@ -331,8 +331,8 @@ const LINUX_BWRAP_UNAVAILABLE_MARKERS = [
   'creating new namespace failed',
   "Can't create user namespace",
   'setting up uid map',
-  'Operation not permitted',
-  'Permission denied',
+  'bwrap: Failed to make',
+  "bwrap: Can't",
 ];
 
 let darwinNestedSeatbelt = false;
@@ -340,9 +340,7 @@ let linuxSelfJailActive = false;
 let linuxBwrapProbed = false;
 
 function isLambdaEnvironment(): boolean {
-  return Boolean(
-    process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.AWS_EXECUTION_ENV,
-  );
+  return Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
 }
 
 function shouldUseLinuxSelfJail(): boolean {
@@ -696,7 +694,7 @@ const readyCacheDirs = new Map<string, string>();
 const precompilingExecutables = new Set<string>();
 const precompilePromises = new Map<
   string,
-  { proc: ChildProcess; promise: Promise<null> }
+  { proc: ChildProcess; promise: Promise<string | null> }
 >();
 const binaryHashes = new Map<string, string>();
 const activeTempDirs = new Set<string>();
@@ -1308,7 +1306,7 @@ function createStagingCacheDirs(executable: string):
 function startBackgroundPrecompile(
   executable: string,
   keepRef = false,
-): Promise<null> {
+): Promise<string | null> {
   const existing = precompilePromises.get(executable);
   if (existing) {
     if (keepRef) {
@@ -1317,16 +1315,18 @@ function startBackgroundPrecompile(
     }
     return existing.promise;
   }
-  if (
-    readyCacheDirs.has(executable) ||
-    precompilingExecutables.has(executable) ||
-    (!keepRef && backgroundWorkerCount() >= getStandbyWorkerBudget())
-  ) {
+  if (readyCacheDirs.has(executable)) {
     return Promise.resolve(null);
+  }
+  if (precompilingExecutables.has(executable)) {
+    return Promise.resolve('AOT cache precompilation already in progress');
+  }
+  if (backgroundWorkerCount() >= getStandbyWorkerBudget()) {
+    return Promise.resolve('Worker concurrency budget exhausted during warmup');
   }
   const staged = createStagingCacheDirs(executable);
   if (!staged) {
-    return Promise.resolve(null);
+    return Promise.resolve('Failed to create AOT cache staging directory');
   }
   const { base, ephemeral, stagingDir, targetDir } = staged;
 
@@ -1347,14 +1347,18 @@ function startBackgroundPrecompile(
       { cacheDir: stagingDir, mode: 'precompile' },
       true,
     );
-  } catch {
+  } catch (error) {
     precompilingExecutables.delete(executable);
     cleanupDir(stagingDir);
-    return Promise.resolve(null);
+    return Promise.resolve(
+      sanitizeDiagnostic(
+        error instanceof Error ? error.message : String(error),
+      ) || 'Failed to spawn AOT precompiler',
+    );
   }
   precompileProcs.add(proc);
 
-  const { promise, resolve } = createPromiseWithResolvers<null>();
+  const { promise, resolve } = createPromiseWithResolvers<string | null>();
   precompilePromises.set(executable, { proc, promise });
 
   const precompileStderr: Buffer[] = [];
@@ -1388,23 +1392,31 @@ function startBackgroundPrecompile(
     precompilingExecutables.delete(executable);
     precompilePromises.delete(executable);
     if (cancelled || !ok) {
-      cleanupDir(stagingDir as string);
+      cleanupDir(stagingDir);
       if (shouldRetryPrecompile(cancelled, code)) {
         resolve(startBackgroundPrecompile(executable, keepRef));
         return;
       }
-      resolve(null);
+      const stderrDetail = sanitizeDiagnostic(
+        Buffer.concat(precompileStderr).toString('utf8'),
+      );
+      resolve(
+        stderrDetail ||
+          (cancelled
+            ? 'AOT precompilation was cancelled'
+            : `AOT precompiler exited with code ${code ?? 'unknown'}`),
+      );
       return;
     }
     let publishedDir = targetDir;
     if (!ephemeral && targetDir && base && stagingDir !== targetDir) {
       try {
-        renameSync(stagingDir as string, targetDir);
-        activeTempDirs.delete(stagingDir as string);
+        renameSync(stagingDir, targetDir);
+        activeTempDirs.delete(stagingDir);
       } catch {
         if (isTrustedCacheDir(base, targetDir)) {
           // Another process published a valid cache concurrently.
-          cleanupDir(stagingDir as string);
+          cleanupDir(stagingDir);
         } else {
           // Existing target is corrupt/partial or locked (e.g. Windows EEXIST).
           // Attempt one safe replacement if we own it; otherwise keep our
@@ -1413,8 +1425,8 @@ function startBackgroundPrecompile(
           if (isPrivateOwnedDirectory(targetDir)) {
             cleanupDir(targetDir);
             try {
-              renameSync(stagingDir as string, targetDir);
-              activeTempDirs.delete(stagingDir as string);
+              renameSync(stagingDir, targetDir);
+              activeTempDirs.delete(stagingDir);
               replaced = true;
             } catch {
               replaced = false;
@@ -1475,7 +1487,23 @@ export async function warmup(): Promise<void> {
     replenishStandby(executable, ready);
     return;
   }
-  await startBackgroundPrecompile(executable, true);
+  const budget = getStandbyWorkerBudget();
+  if (
+    !precompilePromises.has(executable) &&
+    backgroundWorkerCount() >= budget
+  ) {
+    const draining = reclaimBackgroundWorkers(Math.max(0, budget - 1));
+    if (draining) {
+      await draining;
+    }
+  }
+  const failure = await startBackgroundPrecompile(executable, true);
+  if (failure !== null) {
+    throw createLaunchError(failure);
+  }
+  if (!readyCacheDirs.has(executable)) {
+    throw createLaunchError('AOT cache precompilation did not produce a cache');
+  }
 }
 
 function isClaimableStandby(entry: StandbyEntry): boolean {
@@ -1565,6 +1593,7 @@ export function createRuntimeWorker(): RuntimeWorker {
   let ready = false;
   let receivedFrame = false;
   let usedCache = false;
+  let launchedWithBwrap = false;
   let activeExecutable = '';
   let lastRunFrame: Buffer | undefined;
   let retriedNestedSeatbelt = false;
@@ -1654,7 +1683,7 @@ export function createRuntimeWorker(): RuntimeWorker {
       return true;
     }
     if (
-      !linuxSelfJailActive &&
+      launchedWithBwrap &&
       isLinuxBwrapUnavailableFailure(closeCode, stderrText)
     ) {
       if (activateLinuxSelfJailFallback(activeExecutable)) {
@@ -1927,6 +1956,7 @@ export function createRuntimeWorker(): RuntimeWorker {
     if (cacheDir) {
       usedCache = true;
       if (standby) {
+        launchedWithBwrap = standby.usedBwrap;
         stderrChunks = standby.stderrChunks.map(chunk => Buffer.from(chunk));
         ({ stderrBytes } = standby);
         standby.stdinBytesWritten += runFrame.length;
@@ -1938,6 +1968,8 @@ export function createRuntimeWorker(): RuntimeWorker {
         setImmediate(() => replenishStandby(executable, cacheDir));
         return;
       }
+      launchedWithBwrap =
+        process.platform === 'linux' && !shouldUseLinuxSelfJail();
       const proc = spawnRunner(executable, { cacheDir, mode: 'run' });
       if (claimedChildren.has(proc)) {
         throw invalidFrame();
@@ -1953,6 +1985,8 @@ export function createRuntimeWorker(): RuntimeWorker {
     // Wizer-snapshotted interpreter (~25 ms, zero compilation wait) while
     // building the persistent AOT cache in the background for subsequent calls.
     usedCache = false;
+    launchedWithBwrap =
+      process.platform === 'linux' && !shouldUseLinuxSelfJail();
     const proc = spawnRunner(executable, { mode: 'interpret' });
     if (claimedChildren.has(proc)) {
       throw invalidFrame();

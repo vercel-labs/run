@@ -63,6 +63,9 @@ func evalSeccompBPF(prog []sockFilter, data seccompData) (uint32, error) {
 			}
 			acc = binary.LittleEndian.Uint32(raw[inst.k : inst.k+4])
 			pc++
+		case bpfALU | bpfAND | bpfK:
+			acc &= inst.k
+			pc++
 		case bpfJMP | bpfJEQ | bpfK:
 			if acc == inst.k {
 				pc += 1 + int(inst.jt)
@@ -105,6 +108,12 @@ func verifySeccompProgramStatic(prog []sockFilter) error {
 			if inst.k >= seccompDataSize || inst.k%4 != 0 {
 				return fmt.Errorf("pc %d: invalid seccomp_data load offset %d", pc, inst.k)
 			}
+			next := pc + 1
+			if next >= len(prog) {
+				return fmt.Errorf("pc %d: fallthrough past end of program", pc)
+			}
+			edges[pc] = []int{next}
+		case bpfALU | bpfAND | bpfK:
 			next := pc + 1
 			if next >= len(prog) {
 				return fmt.Errorf("pc %d: fallthrough past end of program", pc)
@@ -182,10 +191,89 @@ func allSeccompSpecs() []seccompArchSpec {
 	}
 }
 
+const testSelfPid uint32 = 4242
+
+func verifyTgkillAndCloneRestrictions(t *testing.T, spec seccompArchSpec, prog []sockFilter, selfPid uint32) {
+	t.Helper()
+	// tgkill: ONLY args[0] == selfPid (with upper 32 bits == 0) is allowed.
+	tgkillCases := []struct {
+		name string
+		tgid uint64
+		want uint32
+	}{
+		{"self_pid", uint64(selfPid), seccompRetAllow},
+		{"pid_1", 1, seccompRetEperm},
+		{"host_parent_pid", uint64(selfPid - 1), seccompRetEperm},
+		{"other_pid", uint64(selfPid + 1), seccompRetEperm},
+		{"pid_0", 0, seccompRetEperm},
+		{"high_bits_with_self_pid", (uint64(1) << 32) | uint64(selfPid), seccompRetEperm},
+	}
+	for _, tc := range tgkillCases {
+		got, err := evalSeccompBPF(prog, seccompData{
+			nr:   spec.sysTgkill,
+			arch: spec.auditArch,
+			args: [6]uint64{tc.tgid, uint64(selfPid), 0},
+		})
+		if err != nil {
+			t.Fatalf("tgkill(%s): eval failed: %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Fatalf("tgkill(%s, tgid=0x%x): got 0x%x, want 0x%x", tc.name, tc.tgid, got, tc.want)
+		}
+	}
+
+	// tkill must be denied unconditionally.
+	tkillNr := uint32(amd64SysTkill)
+	if spec.auditArch == auditArchAArch64 {
+		tkillNr = arm64SysTkill
+	}
+	if got, err := evalSeccompBPF(prog, seccompData{
+		nr:   tkillNr,
+		arch: spec.auditArch,
+		args: [6]uint64{uint64(selfPid), 0},
+	}); err != nil || got != seccompRetEperm {
+		t.Fatalf("tkill: got (0x%x, %v), want EPERM", got, err)
+	}
+
+	// clone: ONLY in-process thread creation (CLONE_VM|CLONE_SIGHAND|CLONE_THREAD,
+	// no CLONE_NEW* bits, upper 32 bits == 0) is allowed.
+	goThreadFlags := uint64(0x00050f00) // VM|FS|FILES|SIGHAND|SYSVSEM|THREAD
+	cloneCases := []struct {
+		name  string
+		flags uint64
+		want  uint32
+	}{
+		{"go_thread_flags", goThreadFlags, seccompRetAllow},
+		{"glibc_thread_flags", goThreadFlags | 0x00380000, seccompRetAllow},
+		{"fork_sigchld", 17, seccompRetEperm},
+		{"vfork_flags", 0x00004100, seccompRetEperm},
+		{"missing_clone_thread", 0x00000f00, seccompRetEperm},
+		{"missing_clone_vm", 0x00010800, seccompRetEperm},
+		{"with_clone_newuser", goThreadFlags | 0x10000000, seccompRetEperm},
+		{"with_clone_newpid", goThreadFlags | 0x20000000, seccompRetEperm},
+		{"with_clone_newnet", goThreadFlags | 0x40000000, seccompRetEperm},
+		{"with_clone_newns", goThreadFlags | 0x00020000, seccompRetEperm},
+		{"high_bits_with_thread_flags", (uint64(1) << 32) | goThreadFlags, seccompRetEperm},
+	}
+	for _, tc := range cloneCases {
+		got, err := evalSeccompBPF(prog, seccompData{
+			nr:   spec.sysClone,
+			arch: spec.auditArch,
+			args: [6]uint64{tc.flags},
+		})
+		if err != nil {
+			t.Fatalf("clone(%s): eval failed: %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Fatalf("clone(%s, flags=0x%x): got 0x%x, want 0x%x", tc.name, tc.flags, got, tc.want)
+		}
+	}
+}
+
 func TestSeccompBPFStaticVerification(t *testing.T) {
 	for _, spec := range allSeccompSpecs() {
 		t.Run(spec.name, func(t *testing.T) {
-			prog := buildSeccompProgramForSpec(spec)
+			prog := buildSeccompProgramForSpec(spec, testSelfPid)
 			if err := verifySeccompProgramStatic(prog); err != nil {
 				t.Fatalf("static BPF verification failed: %v", err)
 			}
@@ -210,8 +298,8 @@ func TestSeccompBPFStaticVerification(t *testing.T) {
 					t.Fatalf("duplicate syscall number %d at indices %d and %d", nr, prev, i)
 				}
 				seen[nr] = i
-				if nr == spec.sysMmap || nr == spec.sysMprotect {
-					t.Fatalf("syscall %d must be handled only by W^X check, not allowlist", nr)
+				if nr == spec.sysMmap || nr == spec.sysMprotect || nr == spec.sysTgkill || nr == spec.sysClone {
+					t.Fatalf("syscall %d must be handled only by argument check, not generic allowlist", nr)
 				}
 			}
 		})
@@ -221,7 +309,7 @@ func TestSeccompBPFStaticVerification(t *testing.T) {
 func TestSeccompBPFArchitectureCheck(t *testing.T) {
 	for _, spec := range allSeccompSpecs() {
 		t.Run(spec.name, func(t *testing.T) {
-			prog := buildSeccompProgramForSpec(spec)
+			prog := buildSeccompProgramForSpec(spec, testSelfPid)
 			otherArch := uint32(auditArchAArch64)
 			if spec.auditArch == auditArchAArch64 {
 				otherArch = auditArchX8664
@@ -256,7 +344,8 @@ func TestSeccompBPFArchitectureCheck(t *testing.T) {
 func TestSeccompBPFWXEnforcement(t *testing.T) {
 	for _, spec := range allSeccompSpecs() {
 		t.Run(spec.name, func(t *testing.T) {
-			prog := buildSeccompProgramForSpec(spec)
+			prog := buildSeccompProgramForSpec(spec, testSelfPid)
+			verifyTgkillAndCloneRestrictions(t, spec, prog, testSelfPid)
 			syscalls := []struct {
 				name string
 				nr   uint32
@@ -347,7 +436,7 @@ func TestSeccompBPFDangerousSyscallsDenied(t *testing.T) {
 
 	for _, spec := range allSeccompSpecs() {
 		t.Run(spec.name, func(t *testing.T) {
-			prog := buildSeccompProgramForSpec(spec)
+			prog := buildSeccompProgramForSpec(spec, testSelfPid)
 			cases, ok := dangerous[spec.name]
 			if !ok {
 				t.Fatalf("missing dangerous syscall table for %s", spec.name)
@@ -401,7 +490,7 @@ func TestSeccompBPFRequiredSyscallsAllowed(t *testing.T) {
 
 	for _, spec := range allSeccompSpecs() {
 		t.Run(spec.name, func(t *testing.T) {
-			prog := buildSeccompProgramForSpec(spec)
+			prog := buildSeccompProgramForSpec(spec, testSelfPid)
 			cases, ok := required[spec.name]
 			if !ok {
 				t.Fatalf("missing required syscall table for %s", spec.name)
@@ -440,10 +529,11 @@ func TestSeccompBPFRequiredSyscallsAllowed(t *testing.T) {
 func TestOuterSeccompBPFVerification(t *testing.T) {
 	for _, spec := range allSeccompSpecs() {
 		t.Run(spec.name, func(t *testing.T) {
-			prog := buildOuterSeccompProgramForSpec(spec)
+			prog := buildOuterSeccompProgramForSpec(spec, testSelfPid)
 			if err := verifySeccompProgramStatic(prog); err != nil {
 				t.Fatalf("static verification failed: %v", err)
 			}
+			verifyTgkillAndCloneRestrictions(t, spec, prog, testSelfPid)
 
 			// Architecture guard in instructions 0..2 kills on mismatch.
 			for _, badArch := range []uint32{0x40000003, 0, 0xffffffff} {

@@ -21,16 +21,15 @@ arm64. On Linux, workers run inside `/usr/bin/bwrap` (Bubblewrap with
 `/usr/bin/bwrap` or user namespaces (such as AWS Lambda), workers automatically
 use the built-in `--jail` mode (`PR_SET_PDEATHSIG`, `PR_SET_DUMPABLE=0`,
 `setsid`, `chdir("/")`, rlimits, opportunistic Landlock LSM, and stacked outer
-
-- inner `seccomp(TSYNC)` with W^X enforcement) unless `RUN_REQUIRE_BWRAP=1` is
-  set. macOS confines workers via `/usr/bin/sandbox-exec` (Seatbelt) and
-  in-process rlimits (`PT_DENY_ATTACH`), automatically inheriting an outer
-  Seatbelt sandbox when nested unless `RUN_REQUIRE_SANDBOX=1` is set. Windows
-  confines workers via a 0-capability AppContainer, Job Object, Process
-  Mitigation Policies, and post-AOT ACG W^X enforcement. Call `await warmup()`
-  during AWS Lambda Init to precompile the AOT cache ahead of the first request.
-  Do not treat process-level containment as equivalent to VM-level isolation for
-  hostile multi-tenancy.
+and inner `seccomp(TSYNC)` with W^X enforcement) unless `RUN_REQUIRE_BWRAP=1` is
+set. macOS confines workers via `/usr/bin/sandbox-exec` (Seatbelt) and
+in-process rlimits (`PT_DENY_ATTACH`), automatically inheriting an outer
+Seatbelt sandbox when nested unless `RUN_REQUIRE_SANDBOX=1` is set. Windows
+confines workers via a 0-capability AppContainer, Job Object, Process
+Mitigation Policies, and post-AOT ACG W^X enforcement. Call `await warmup()`
+during AWS Lambda Init to precompile the AOT cache ahead of the first request.
+Do not treat process-level containment as equivalent to VM-level isolation for
+hostile multi-tenancy.
 
 Keep the installed package alongside bundled server code, or copy the matching
 `dist/bin/run-<platform>-<arch>` executable (`.exe` on Windows) into `../bin`

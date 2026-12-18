@@ -63,12 +63,25 @@ func TestLinuxSelfJailSubprocessHelper(t *testing.T) {
 	if err != nil || wd != "/" {
 		t.Fatalf("expected cwd /, got %q (%v)", wd, err)
 	}
-	// Outer seccomp must deny socket creation and kill immediately.
+	// Outer seccomp must deny socket creation, kill, tkill, cross-PID tgkill,
+	// and process-forking clone immediately, while still allowing self tgkill.
 	if _, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0); !errors.Is(err, syscall.EPERM) {
 		t.Fatalf("expected EPERM on socket under outer seccomp, got %v", err)
 	}
 	if err := syscall.Kill(os.Getpid(), 0); !errors.Is(err, syscall.EPERM) {
 		t.Fatalf("expected EPERM on kill under outer seccomp, got %v", err)
+	}
+	if _, _, errno := syscall.Syscall(syscall.SYS_TKILL, uintptr(syscall.Gettid()), 0, 0); errno != syscall.EPERM {
+		t.Fatalf("expected EPERM on tkill under outer seccomp, got %v", errno)
+	}
+	if err := syscall.Tgkill(os.Getppid(), os.Getppid(), 0); !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("expected EPERM on cross-PID tgkill(ppid) under outer seccomp, got %v", err)
+	}
+	if err := syscall.Tgkill(os.Getpid(), syscall.Gettid(), 0); err != nil {
+		t.Fatalf("expected self tgkill to succeed under outer seccomp, got %v", err)
+	}
+	if _, _, errno := syscall.Syscall6(syscall.SYS_CLONE, uintptr(syscall.SIGCHLD), 0, 0, 0, 0, 0); errno != syscall.EPERM {
+		t.Fatalf("expected EPERM on process-forking clone under outer seccomp, got %v", errno)
 	}
 	if mode == "run" && cacheDir != "" {
 		// Reading an existing file inside cacheDir must succeed before inner seccomp.

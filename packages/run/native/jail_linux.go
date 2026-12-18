@@ -40,6 +40,18 @@ const (
 	precompileMaxFileSize = 64 << 20
 )
 
+// allThreadsSyscallOrCurrent runs trap across all Go OS threads via
+// syscall.AllThreadsSyscall (used in CGO_ENABLED=0 production builds) and falls
+// back to syscall.Syscall only when ENOTSUP is returned under CGO_ENABLED=1
+// (such as `go test -race`).
+func allThreadsSyscallOrCurrent(trap, a1, a2, a3 uintptr) syscall.Errno {
+	_, _, errno := syscall.AllThreadsSyscall(trap, a1, a2, a3)
+	if errno == syscall.ENOTSUP {
+		_, _, errno = syscall.Syscall(trap, a1, a2, a3)
+	}
+	return errno
+}
+
 // applyLinuxLandlock opportunistically enforces Linux Landlock LSM filesystem
 // containment across all Go OS threads (zero privileges or namespaces needed).
 // On kernels < 5.13 or kernels with Landlock disabled (ENOSYS/EOPNOTSUPP), it
@@ -121,7 +133,7 @@ func applyLinuxLandlock(mode, absCacheDir string) error {
 		}
 	}
 
-	if _, _, errno := syscall.AllThreadsSyscall(sysLandlockRestrictSelf, rulesetFd, 0, 0); errno != 0 {
+	if errno := allThreadsSyscallOrCurrent(sysLandlockRestrictSelf, rulesetFd, 0, 0); errno != 0 {
 		return fmt.Errorf("landlock_restrict_self: %w", errno)
 	}
 	return nil
@@ -134,7 +146,7 @@ func applyLinuxLandlock(mode, absCacheDir string) error {
 // syscall allowlist + W^X filter before any untrusted guest JS executes.
 func prepareLinuxSelfJail(mode, absCacheDir string) error {
 	ppid := os.Getppid()
-	if _, _, errno := syscall.AllThreadsSyscall(syscall.SYS_PRCTL, prSetPdeathsig, uintptr(syscall.SIGKILL), 0); errno != 0 {
+	if errno := allThreadsSyscallOrCurrent(syscall.SYS_PRCTL, prSetPdeathsig, uintptr(syscall.SIGKILL), 0); errno != 0 {
 		return fmt.Errorf("prctl(PR_SET_PDEATHSIG): %w", errno)
 	}
 	// Close the fork/exec race: if our parent already exited before PDEATHSIG
@@ -142,7 +154,7 @@ func prepareLinuxSelfJail(mode, absCacheDir string) error {
 	if os.Getppid() != ppid {
 		return fmt.Errorf("parent process exited before self-jail armed")
 	}
-	if _, _, errno := syscall.AllThreadsSyscall(syscall.SYS_PRCTL, prSetDumpable, 0, 0); errno != 0 {
+	if errno := allThreadsSyscallOrCurrent(syscall.SYS_PRCTL, prSetDumpable, 0, 0); errno != 0 {
 		return fmt.Errorf("prctl(PR_SET_DUMPABLE): %w", errno)
 	}
 	// Detach from any controlling terminal/session (best-effort if already leader).
@@ -163,7 +175,7 @@ func prepareLinuxSelfJail(mode, absCacheDir string) error {
 		return fmt.Errorf("setrlimit FSIZE: %w", err)
 	}
 
-	if _, _, errno := syscall.AllThreadsSyscall(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0); errno != 0 {
+	if errno := allThreadsSyscallOrCurrent(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0); errno != 0 {
 		return fmt.Errorf("prctl(PR_SET_NO_NEW_PRIVS): %w", errno)
 	}
 	if err := applyLinuxLandlock(mode, absCacheDir); err != nil {

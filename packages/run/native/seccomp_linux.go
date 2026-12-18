@@ -27,11 +27,11 @@ type sockFprog struct {
 }
 
 func buildSeccompProgram() []sockFilter {
-	return buildSeccompProgramForSpec(currentSeccompSpec())
+	return buildSeccompProgramForSpec(currentSeccompSpec(), uint32(syscall.Getpid()))
 }
 
 func buildOuterSeccompProgram() []sockFilter {
-	return buildOuterSeccompProgramForSpec(currentSeccompSpec())
+	return buildOuterSeccompProgramForSpec(currentSeccompSpec(), uint32(syscall.Getpid()))
 }
 
 func installSeccompTSYNC(prog []sockFilter) error {
