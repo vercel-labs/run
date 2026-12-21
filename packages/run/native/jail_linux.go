@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"strconv"
 	"syscall"
 	"unsafe"
 )
@@ -139,6 +140,43 @@ func applyLinuxLandlock(mode, absCacheDir string) error {
 	return nil
 }
 
+// Only stdio is part of the launcher contract. Descriptors inherited through
+// exec cannot have FD_CLOEXEC set. Keep close-on-exec descriptors opened since
+// exec, including the Go runtime's epoll and eventfd handles.
+func closeInheritedFDs() error {
+	dir, err := os.Open("/proc/self/fd")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		fd, err := strconv.Atoi(name)
+		if err != nil {
+			return err
+		}
+		if fd <= 2 {
+			continue
+		}
+		flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
+		if errno == syscall.EBADF {
+			continue // A transient runtime descriptor has already closed.
+		}
+		if errno != 0 {
+			return fmt.Errorf("inspect fd %d: %w", fd, errno)
+		}
+		if flags&syscall.FD_CLOEXEC == 0 {
+			if err := syscall.Close(fd); err != nil {
+				return fmt.Errorf("close fd %d: %w", fd, err)
+			}
+		}
+	}
+	return nil
+}
+
 // prepareLinuxSelfJail applies unprivileged Linux process containment for
 // environments without Bubblewrap or user namespaces (such as AWS Lambda and
 // restricted containers). It runs at process startup before precompiling or
@@ -153,6 +191,9 @@ func prepareLinuxSelfJail(mode, absCacheDir string) error {
 	// was armed, abort immediately instead of running orphaned.
 	if os.Getppid() != ppid {
 		return fmt.Errorf("parent process exited before self-jail armed")
+	}
+	if err := closeInheritedFDs(); err != nil {
+		return fmt.Errorf("close inherited descriptors: %w", err)
 	}
 	if errno := allThreadsSyscallOrCurrent(syscall.SYS_PRCTL, prSetDumpable, 0, 0); errno != 0 {
 		return fmt.Errorf("prctl(PR_SET_DUMPABLE): %w", errno)

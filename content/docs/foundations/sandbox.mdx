@@ -101,8 +101,10 @@ first worker message. Other startup failures propagate to the caller.
 Outside Lambda, the first launch using the built-in jail emits a
 `RUN_BWRAP_FALLBACK` process warning.
 
-The built-in jail shares the host user identity and namespaces. When the
-kernel supports Landlock, the precompiler can write to its staging directory,
+The built-in jail shares the host user identity and namespaces. At startup
+it uses `/proc/self/fd` to close inherited descriptors other than standard
+input, output and error. Startup fails if it cannot inspect the descriptors.
+When the kernel supports Landlock, the precompiler can write to its staging directory,
 cached workers can read the cache, and interpreter workers receive no
 filesystem grants. When Landlock is unavailable, these additional filesystem
 restrictions are absent. Both launchers require seccomp filtering at startup

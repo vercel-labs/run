@@ -68,7 +68,8 @@ guest execution. Choose the Linux isolation policy at process startup.
 - Set `RUN_REQUIRE_BWRAP=1` to require Bubblewrap for every Linux worker.
   Execution fails if Bubblewrap cannot start.
 
-The built-in jail shares the host namespaces and user identity. It applies
+The built-in jail shares the host namespaces and user identity. It requires
+access to `/proc/self/fd` at startup to close inherited descriptors. It applies
 resource limits and uses Landlock for filesystem restrictions when available.
 Both launchers require successful seccomp setup for guest execution. Use
 VM-level isolation for hostile multi-tenancy.
