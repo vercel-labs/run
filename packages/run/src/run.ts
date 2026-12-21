@@ -7,6 +7,7 @@ import type {
   InvokableHostFunction,
 } from './runtime/invocation-sentinel.js';
 import { runManaged } from './runtime/manager.js';
+import { warmup as warmupRuntime } from './runtime/process-worker.js';
 import type {
   ContinuationCodec,
   HostFunctionManifest,
@@ -17,6 +18,8 @@ import type {
   Runner,
   RunnerOptions,
   SyncHostFunctions,
+  WarmupOptions,
+  WarmupResult,
 } from './types.js';
 
 const isRunSourceType = (
@@ -364,3 +367,11 @@ export const run = async <OUTPUT = unknown>(
   }
   return await defaultRunner.runner.run<OUTPUT>(input);
 };
+
+/**
+ * Prepares the native QuickJS compilation cache when capacity permits.
+ * A ready result describes the cache. Standby startup is best effort and
+ * can still be in progress when this promise settles.
+ */
+export const warmup = (options?: WarmupOptions): Promise<WarmupResult> =>
+  warmupRuntime(options);

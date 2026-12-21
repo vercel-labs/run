@@ -15,11 +15,36 @@ repeating already invoked host functions.
 ## Runtime requirements
 
 The package ships native executables for Linux, Windows and macOS on x64 and
-arm64. Linux requires `/usr/bin/bwrap` (Bubblewrap with `--disable-userns`)
-and permission to create user and network namespaces. If jail setup fails,
-execution fails; there is no unjailed Linux fallback. Windows and macOS run a
-separate process without the Linux jail. Do not use those paths as equivalent
-isolation for mutually untrusted tenants.
+arm64. Linux uses two layers of seccomp filtering and enforces W^X before
+guest execution. Choose the Linux isolation policy at process startup.
+
+- By default, `run` uses Bubblewrap at `/usr/bin/bwrap` with user, mount, PID
+  and network namespaces. On AWS Lambda or when Bubblewrap is absent, it
+  selects the built-in `--jail` launcher. A recognized namespace permission
+  or support error during startup also switches the process to this launcher.
+  Outside Lambda, the first built-in launch emits a `RUN_BWRAP_FALLBACK` warning.
+- Set `RUN_REQUIRE_BWRAP=1` to require Bubblewrap for every Linux worker.
+  Execution fails if Bubblewrap cannot start.
+
+The built-in jail shares the host namespaces and user identity. It requires
+access to `/proc/self/fd` at startup to close inherited descriptors. It applies
+resource limits and uses Landlock for filesystem restrictions when available.
+Both launchers require successful seccomp setup for guest execution. Use
+VM-level isolation for hostile multi-tenancy.
+
+macOS uses Seatbelt and process limits. Nested workers may inherit an outer
+Seatbelt sandbox unless `RUN_REQUIRE_SANDBOX=1` is set. Windows uses a
+zero-capability AppContainer, a Job Object, process mitigation policies and
+post-AOT ACG enforcement.
+
+Optionally call `await warmup({ timeoutMs: 5000 })` during initialization.
+It reports whether the AOT cache is ready or compilation was skipped for
+lack of capacity. The default timeout is five seconds. Handle rejections at
+module scope if the application should still start after a warmup failure.
+
+Standby startup is best effort. Set `RUN_STANDBY_WORKERS=0` to disable
+one-shot standbys. The default limit is 4 on servers, 1 on Lambda above
+512 MB and 0 on Lambda at or below 512 MB, with a maximum of 8.
 
 Keep the installed package alongside bundled server code, or copy the matching
 `dist/bin/run-<platform>-<arch>` executable (`.exe` on Windows) into `../bin`

@@ -14,7 +14,7 @@ const DEFAULT_MAX_IN_FLIGHT_BRIDGE_REQUESTS = 32;
 const DEFAULT_MAX_CONTINUATION_BYTES = 32 * 1024 * 1024;
 const MAX_LIMIT_VALUE = 2_147_483_647;
 
-const positiveInteger = (
+export const positiveInteger = (
   value: number | undefined,
   fallback: number,
   path: string,

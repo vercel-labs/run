@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { channel } from 'node:diagnostics_channel';
 import { EventEmitter } from 'node:events';
 // @banned-pattern-ignore: audited worker transport manages only verified binary stat keys and private AOT cache directories with no user input
 import nodeFs from 'node:fs';
@@ -10,9 +11,15 @@ import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   MAX_SERIALIZED_ERROR_BYTES,
+  RunAbortedError,
   RunBridgeLimitError,
+  RunError,
   RunProtocolError,
+  RunTimeoutError,
 } from '../errors.js';
+import { raceAgainstAbort } from '../host-function-invocation.js';
+import type { WarmupOptions, WarmupResult } from '../types.js';
+import { positiveInteger } from '../utils/options.js';
 import { createPromiseWithResolvers } from '../utils/promise-with-resolvers.js';
 import { parseJson } from '../utils/parse-json.js';
 import { wrapUserCode } from './guest-sources.js';
@@ -46,6 +53,7 @@ export interface LaunchCommandOptions {
   arch?: string;
   cacheDir?: string;
   darwinNestedSeatbelt?: boolean;
+  linuxSelfJail?: boolean;
   mode?: 'interpret' | 'precompile' | 'run';
   seccompFd?: number;
 }
@@ -156,20 +164,42 @@ const sanitizeDiagnostic = (text: string): string =>
     .trim()
     .slice(0, MAX_LAUNCH_STDERR_BYTES);
 
-const createLaunchError = (detail?: string): Error => {
-  let hint = ' Check the installed native binary for this platform.';
-  if (process.platform === 'linux') {
+type LinuxSandbox = 'bwrap-seccomp' | 'linux-seccomp';
+type SandboxMode =
+  | LinuxSandbox
+  | 'seatbelt'
+  | 'darwin-nested-inherited'
+  | 'windows-jail'
+  | 'none';
+
+const workerStarted = channel('run:worker:started');
+
+function createLaunchError(
+  sandboxMode: SandboxMode,
+  phase: 'worker' | 'precompile',
+  detail?: string,
+): RunError {
+  let hint = 'Check the installed native binary for this platform.';
+  if (sandboxMode === 'bwrap-seccomp') {
     hint =
-      ' Check /usr/bin/bwrap, user namespaces and the installed Linux binary.';
-  } else if (process.platform === 'darwin') {
+      'Check /usr/bin/bwrap, user namespaces and the installed Linux binary.';
+  } else if (sandboxMode === 'linux-seccomp') {
     hint =
-      ' Check /usr/bin/sandbox-exec and the installed macOS binary (set RUN_REQUIRE_SANDBOX=1 to fail closed under nested Seatbelt).';
+      'Check the installed Linux binary and kernel support for seccomp with TSYNC.';
+  } else if (sandboxMode === 'seatbelt') {
+    hint = 'Check /usr/bin/sandbox-exec and the installed macOS binary.';
   }
-  const suffix = detail ? ` (${detail})` : '';
-  return new Error(
-    `Standalone runner failed before its first message.${hint}${suffix}`,
+  const message =
+    phase === 'worker'
+      ? 'Standalone runner failed before its first message.'
+      : 'AOT precompilation failed.';
+  const suffix = detail ? ` (${sanitizeDiagnostic(detail)})` : '';
+  return new RunError(
+    `${message} [${sandboxMode}] ${hint}${suffix}`,
+    phase === 'worker' ? 'RUN_WORKER_LAUNCH' : 'RUN_WARMUP',
+    { phase, sandboxMode },
   );
-};
+}
 
 // The message kind isn't known until the body arrives. Allow the largest
 // configured field with worst-case JSON escaping, plus 8 KiB for the escaped
@@ -324,16 +354,59 @@ export function encodeFrame(value: unknown): Buffer {
 
 const DARWIN_NESTED_SEATBELT_EXIT = 71;
 const DARWIN_NESTED_SEATBELT_MARKER = 'sandbox_apply: Operation not permitted';
+// Bubblewrap changed the EPERM wording after 0.11. Only a namespace capability
+// failure warrants a process-wide fallback. Surface packaging, mount, and
+// transient resource errors (including namespace exhaustion) to the caller.
+const BWRAP_NAMESPACE_ERRORS = [
+  /^bwrap: No permissions to (?:creating new|create a new) namespace(?:,|$)/iu,
+  /^bwrap: Creating new namespace failed, likely because the kernel does not support user namespaces\./iu,
+  /^bwrap: (?:Creating new namespace failed|Can't create user namespace|setting up uid map): (?:Operation not permitted|Permission denied)$/iu,
+];
 
 let darwinNestedSeatbelt = false;
+let automaticLinuxSandbox: LinuxSandbox | undefined;
+let warnedAboutLinuxFallback = false;
 
-/** @internal */
-export function getSandboxMode(): string {
-  if (process.platform === 'linux') {
+function isLambdaEnvironment(): boolean {
+  // Other AWS services (including ECS) also set AWS_EXECUTION_ENV.
+  return (
+    Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME) ||
+    /^AWS_Lambda(?:_|$)/u.test(process.env.AWS_EXECUTION_ENV ?? '')
+  );
+}
+
+function detectLinuxSandbox(): LinuxSandbox {
+  if (isLambdaEnvironment()) {
+    return 'linux-seccomp';
+  }
+  try {
+    if (!lstatSync('/usr/bin/bwrap', { throwIfNoEntry: false })) {
+      return 'linux-seccomp';
+    }
+  } catch {
+    // Let spawn report access and I/O errors. Only absence permits fallback.
+  }
+  return 'bwrap-seccomp';
+}
+
+function linuxSandbox(): LinuxSandbox {
+  // Check strict policy even after a previous automatic selection.
+  if (process.env.RUN_REQUIRE_BWRAP === '1') {
     return 'bwrap-seccomp';
   }
+  automaticLinuxSandbox ??= detectLinuxSandbox();
+  return automaticLinuxSandbox;
+}
+
+/** @internal */
+export function getSandboxMode(): SandboxMode {
+  if (process.platform === 'linux') {
+    return linuxSandbox();
+  }
   if (process.platform === 'darwin') {
-    return darwinNestedSeatbelt ? 'darwin-nested-inherited' : 'seatbelt';
+    return darwinNestedSeatbelt && process.env.RUN_REQUIRE_SANDBOX !== '1'
+      ? 'darwin-nested-inherited'
+      : 'seatbelt';
   }
   if (process.platform === 'win32') {
     return 'windows-jail';
@@ -561,10 +634,22 @@ export function launchCommand(
     arch = process.arch,
     cacheDir,
     darwinNestedSeatbelt: nestedSeatbelt = false,
+    linuxSelfJail = false,
     mode = 'run',
     seccompFd,
   } = options;
   if (platform === 'linux') {
+    if (linuxSelfJail) {
+      return {
+        args: [
+          '--jail',
+          '--parent-pid',
+          String(process.pid),
+          ...buildModeArgs(mode, cacheDir),
+        ],
+        command: executable,
+      };
+    }
     return buildLinuxBwrapLaunch(executable, mode, cacheDir, seccompFd);
   }
   if (platform === 'darwin') {
@@ -597,20 +682,29 @@ function runnerPath(): string {
 
 function spawnRunner(
   executable: string,
+  sandboxMode: SandboxMode,
   options: LaunchCommandOptions,
   ignoreStdio = false,
 ): ChildProcess {
+  // Warn on actual launches, including precompile and standby, never on a
+  // diagnostics query. Lambda selects this launcher by design.
+  if (
+    sandboxMode === 'linux-seccomp' &&
+    !warnedAboutLinuxFallback &&
+    !isLambdaEnvironment()
+  ) {
+    warnedAboutLinuxFallback = true;
+    process.emitWarning(
+      'Bubblewrap is unavailable. The built-in Linux jail shares the host user and namespaces. Set RUN_REQUIRE_BWRAP=1 to require namespace isolation.',
+      { code: 'RUN_BWRAP_FALLBACK' },
+    );
+  }
   const useOuterSeccomp =
-    process.platform === 'linux' && outerSeccompFilter !== undefined;
-  const useDarwinNestedFallback =
-    process.platform === 'darwin' &&
-    darwinNestedSeatbelt &&
-    process.env.RUN_REQUIRE_SANDBOX !== '1';
+    sandboxMode === 'bwrap-seccomp' && outerSeccompFilter !== undefined;
   const { command, args } = launchCommand(process.platform, executable, {
     ...options,
-    ...(process.platform === 'darwin'
-      ? { darwinNestedSeatbelt: useDarwinNestedFallback }
-      : undefined),
+    darwinNestedSeatbelt: sandboxMode === 'darwin-nested-inherited',
+    linuxSelfJail: sandboxMode === 'linux-seccomp',
     ...(useOuterSeccomp ? { seccompFd: 3 } : undefined),
   });
   const stdio: ('ignore' | 'pipe')[] = ignoreStdio
@@ -645,7 +739,18 @@ function spawnRunner(
 }
 
 const readyCacheDirs = new Map<string, string>();
-const precompilingExecutables = new Set<string>();
+type PrecompileResult = WarmupResult | { status: 'failed'; error: RunError };
+// Shared across retries so a waiter always releases the current child.
+interface PrecompileDemand {
+  background: boolean;
+  waiters: number;
+}
+interface PrecompileJob {
+  proc: ChildProcess;
+  promise: Promise<PrecompileResult>;
+  demand: PrecompileDemand;
+}
+const precompileJobs = new Map<string, PrecompileJob>();
 const binaryHashes = new Map<string, string>();
 const activeTempDirs = new Set<string>();
 let precompileProcs = new Set<ChildProcess>();
@@ -668,20 +773,45 @@ function getBinaryKey(executable: string): string | undefined {
   }
 }
 
-function getPersistentCacheBase(): string | undefined {
+function getLinuxTmpCacheBase(): string | undefined {
+  if (process.platform !== 'linux') {
+    return undefined;
+  }
   try {
-    if (process.platform === 'win32') {
-      // Never fall back to a potentially shared tmpdir() on Windows where
-      // POSIX ownership checks do not apply; return undefined to force a
-      // process-private ephemeral mkdtempSync cache directory instead.
-      const base = process.env.LOCALAPPDATA;
-      return base ? join(base, 'run-aot') : undefined;
-    }
-    const base = process.env.XDG_CACHE_HOME || join(homedir(), '.cache');
-    return join(base, 'run-aot');
+    const uid =
+      typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
+    return join(tmpdir(), `run-aot-${uid}`);
   } catch {
     return undefined;
   }
+}
+
+function getPersistentCacheBases(): string[] {
+  const bases: string[] = [];
+  try {
+    if (process.platform === 'win32') {
+      // Never fall back to a potentially shared tmpdir() on Windows where
+      // POSIX ownership checks do not apply; return [] to force a
+      // process-private ephemeral mkdtempSync cache directory instead.
+      const base = process.env.LOCALAPPDATA;
+      if (base) {
+        bases.push(join(base, 'run-aot'));
+      }
+      return bases;
+    }
+    if (process.env.XDG_CACHE_HOME) {
+      bases.push(join(process.env.XDG_CACHE_HOME, 'run-aot'));
+    } else if (!(process.platform === 'linux' && isLambdaEnvironment())) {
+      bases.push(join(homedir(), '.cache', 'run-aot'));
+    }
+  } catch {
+    // Fall through to Linux /tmp fallback if homedir() fails.
+  }
+  const linuxTmp = getLinuxTmpCacheBase();
+  if (linuxTmp && !bases.includes(linuxTmp)) {
+    bases.push(linuxTmp);
+  }
+  return bases;
 }
 
 function isPrivateOwnedDirectory(dir: string): boolean {
@@ -723,8 +853,8 @@ function isPrivateOwnedFile(filePath: string): boolean {
   }
 }
 
-function isTrustedCacheDir(baseDir: string, dir: string): boolean {
-  if (!isPrivateOwnedDirectory(baseDir) || !isPrivateOwnedDirectory(dir)) {
+function hasCacheArtifact(dir: string): boolean {
+  if (!isPrivateOwnedDirectory(dir)) {
     return false;
   }
   try {
@@ -746,6 +876,10 @@ function isTrustedCacheDir(baseDir: string, dir: string): boolean {
   } catch {
     return false;
   }
+}
+
+function isTrustedCacheDir(baseDir: string, dir: string): boolean {
+  return isPrivateOwnedDirectory(baseDir) && hasCacheArtifact(dir);
 }
 
 function cleanupDir(dir: string): void {
@@ -790,8 +924,10 @@ function resolveReadyCacheDir(executable: string): string | undefined {
     readyCacheDirs.delete(executable);
   }
   const key = getBinaryKey(executable);
-  const base = getPersistentCacheBase();
-  if (key && base) {
+  if (!key) {
+    return undefined;
+  }
+  for (const base of getPersistentCacheBases()) {
     const persistentDir = join(base, key);
     if (isTrustedCacheDir(base, persistentDir)) {
       readyCacheDirs.set(executable, persistentDir);
@@ -810,7 +946,7 @@ interface StandbyEntry {
   claimedBySentinel: string | undefined;
   closed: Promise<number>;
   earlyStdoutBytes: number;
-  idleTimer: ReturnType<typeof setTimeout>;
+  idleTimer: ReturnType<typeof setTimeout> | undefined;
   onClose: (code: number | null) => void;
   onEarlyStdout: (chunk: Buffer) => void;
   onError: () => void;
@@ -825,7 +961,7 @@ interface StandbyEntry {
   stderrBytes: number;
   stderrChunks: Buffer[];
   stdinBytesWritten: number;
-  readonly usedSeatbelt: boolean;
+  readonly sandboxMode: SandboxMode;
 }
 
 const standbyPools = new Map<string, StandbyEntry[]>();
@@ -882,15 +1018,15 @@ function ensureExitCleanup(): void {
 }
 
 function getStandbyPoolLimit(): number {
-  const raw = process.env.RUN_STANDBY_WORKERS;
-  if (raw === undefined) {
-    return STANDBY_POOL_SIZE;
+  const raw = process.env.RUN_STANDBY_WORKERS?.trim();
+  if (raw && /^\d+$/u.test(raw) && Number.isSafeInteger(Number(raw))) {
+    return Math.min(MAX_STANDBY_POOL_SIZE, Number(raw));
   }
-  const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed < 0) {
-    return STANDBY_POOL_SIZE;
+  if (isLambdaEnvironment()) {
+    const memMb = Number(process.env.AWS_LAMBDA_FUNCTION_MEMORY_SIZE);
+    return memMb > 0 && memMb <= 512 ? 0 : 1;
   }
-  return Math.min(MAX_STANDBY_POOL_SIZE, parsed);
+  return STANDBY_POOL_SIZE;
 }
 
 function unrefStream(stream: Readable | Writable | null | undefined): void {
@@ -976,6 +1112,27 @@ function discardStandbyPool(executable: string): void {
   }
 }
 
+function isLinuxBwrapUnavailableFailure(
+  code: number | null | undefined,
+  stderrText: string,
+): boolean {
+  if (process.platform !== 'linux' || code !== 1) {
+    return false;
+  }
+  return stderrText
+    .split('\n')
+    .some(line => BWRAP_NAMESPACE_ERRORS.some(pattern => pattern.test(line)));
+}
+
+function activateLinuxSelfJailFallback(executable: string): boolean {
+  if (process.env.RUN_REQUIRE_BWRAP === '1') {
+    return false;
+  }
+  automaticLinuxSandbox = 'linux-seccomp';
+  discardStandbyPool(executable);
+  return true;
+}
+
 function activateDarwinNestedSeatbeltFallback(executable: string): boolean {
   if (process.env.RUN_REQUIRE_SANDBOX === '1') {
     return false;
@@ -997,12 +1154,10 @@ function invalidateCache(executable: string, removeCorruptDir = false): void {
 
 function spawnStandby(executable: string, cacheDir: string): void {
   ensureExitCleanup();
-  const usedSeatbelt =
-    process.platform === 'darwin' &&
-    (!darwinNestedSeatbelt || process.env.RUN_REQUIRE_SANDBOX === '1');
+  const sandboxMode = getSandboxMode();
   let proc: ChildProcess;
   try {
-    proc = spawnRunner(executable, { cacheDir, mode: 'run' });
+    proc = spawnRunner(executable, sandboxMode, { cacheDir, mode: 'run' });
   } catch {
     return;
   }
@@ -1012,10 +1167,9 @@ function spawnStandby(executable: string, cacheDir: string): void {
     claimedBySentinel: undefined,
     closed,
     earlyStdoutBytes: 0,
-    idleTimer: setTimeout(
-      () => discardStandby(executable, entry),
-      STANDBY_IDLE_MS,
-    ),
+    idleTimer: isLambdaEnvironment()
+      ? undefined
+      : setTimeout(() => discardStandby(executable, entry), STANDBY_IDLE_MS),
     onClose: code => {
       if (entry.state !== 'warming') {
         return;
@@ -1023,14 +1177,17 @@ function spawnStandby(executable: string, cacheDir: string): void {
       entry.state = 'discarded';
       clearTimeout(entry.idleTimer);
       removeStandbyEntry(executable, entry);
+      const stderrText = Buffer.concat(entry.stderrChunks).toString('utf8');
       if (
-        !darwinNestedSeatbelt &&
-        isDarwinNestedSeatbeltFailure(
-          code,
-          Buffer.concat(entry.stderrChunks).toString('utf8'),
-        )
+        sandboxMode === 'seatbelt' &&
+        isDarwinNestedSeatbeltFailure(code, stderrText)
       ) {
         activateDarwinNestedSeatbeltFallback(executable);
+      } else if (
+        sandboxMode === 'bwrap-seccomp' &&
+        isLinuxBwrapUnavailableFailure(code, stderrText)
+      ) {
+        activateLinuxSelfJailFallback(executable);
       }
       resolveClosed(code ?? -1);
     },
@@ -1057,14 +1214,14 @@ function spawnStandby(executable: string, cacheDir: string): void {
     onStdoutError: () => discardStandby(executable, entry),
     proc,
     resolveClosed,
+    sandboxMode,
     standbyId: Symbol('run.standby-worker'),
     state: 'warming',
     stderrBytes: 0,
     stderrChunks: [],
     stdinBytesWritten: 0,
-    usedSeatbelt,
   };
-  entry.idleTimer.unref();
+  entry.idleTimer?.unref();
   // Register process error/close handlers before touching stdio streams so
   // EMFILE/ENFILE spawns (where Node leaves stdio null) cannot throw unhandled.
   proc.on('error', entry.onError);
@@ -1149,99 +1306,179 @@ function replenishStandby(executable: string, cacheDir: string): void {
   }
 }
 
-function startBackgroundPrecompile(executable: string): void {
-  if (
-    readyCacheDirs.has(executable) ||
-    precompilingExecutables.has(executable) ||
-    backgroundWorkerCount() >= getStandbyWorkerBudget()
-  ) {
-    return;
-  }
+function createStagingCacheDirs(executable: string):
+  | {
+      base: string | undefined;
+      ephemeral: boolean;
+      stagingDir: string;
+      targetDir: string;
+    }
+  | undefined {
   const key = getBinaryKey(executable);
-  const base = getPersistentCacheBase();
-  let stagingDir: string | undefined;
-  let targetDir: string | undefined;
-  let ephemeral = false;
-
-  if (key && base) {
-    try {
-      mkdirSync(base, { mode: 0o700, recursive: true });
-      if (isPrivateOwnedDirectory(base)) {
-        pruneStaleStagingDirs(base);
-        stagingDir = mkdtempSync(join(base, `staging-${key}-`));
-        targetDir = join(base, key);
+  if (key) {
+    for (const candidateBase of getPersistentCacheBases()) {
+      try {
+        mkdirSync(candidateBase, { mode: 0o700, recursive: true });
+        if (isPrivateOwnedDirectory(candidateBase)) {
+          pruneStaleStagingDirs(candidateBase);
+          return {
+            base: candidateBase,
+            ephemeral: false,
+            stagingDir: mkdtempSync(join(candidateBase, `staging-${key}-`)),
+            targetDir: join(candidateBase, key),
+          };
+        }
+      } catch {
+        // Try next candidate persistent base.
       }
-    } catch {
-      stagingDir = undefined;
-      targetDir = undefined;
     }
   }
-  if (!stagingDir) {
-    try {
-      stagingDir = mkdtempSync(join(tmpdir(), 'run-aot-'));
-      targetDir = stagingDir;
-      ephemeral = true;
-    } catch {
-      return;
-    }
+  try {
+    const stagingDir = mkdtempSync(join(tmpdir(), 'run-aot-'));
+    return {
+      base: undefined,
+      ephemeral: true,
+      stagingDir,
+      targetDir: stagingDir,
+    };
+  } catch {
+    return undefined;
   }
+}
+
+function startBackgroundPrecompile(
+  executable: string,
+  sharedDemand?: PrecompileDemand,
+): Promise<PrecompileResult> {
+  const existing = precompileJobs.get(executable);
+  if (existing) {
+    if (sharedDemand) {
+      existing.proc.ref();
+      refStream(existing.proc.stderr);
+    } else {
+      existing.demand.background = true;
+    }
+    return existing.promise;
+  }
+  if (readyCacheDirs.has(executable)) {
+    return Promise.resolve({ cache: 'hit', status: 'ready' });
+  }
+  if (backgroundWorkerCount() >= getStandbyWorkerBudget()) {
+    return Promise.resolve({
+      reason: 'insufficient-capacity',
+      status: 'skipped',
+    });
+  }
+  const staged = createStagingCacheDirs(executable);
+  if (!staged) {
+    return Promise.resolve({
+      error: new RunError(
+        'Cannot create a writable AOT cache staging directory.',
+        'RUN_WARMUP',
+        { phase: 'staging' },
+      ),
+      status: 'failed',
+    });
+  }
+  const { base, ephemeral, stagingDir, targetDir } = staged;
 
   activeTempDirs.add(stagingDir);
-  precompilingExecutables.add(executable);
   ensureExitCleanup();
 
-  const launchedWithSeatbelt =
-    process.platform === 'darwin' &&
-    !darwinNestedSeatbelt &&
-    process.env.RUN_REQUIRE_SANDBOX !== '1';
+  const sandboxMode = getSandboxMode();
   let proc: ChildProcess;
   try {
     proc = spawnRunner(
       executable,
+      sandboxMode,
       { cacheDir: stagingDir, mode: 'precompile' },
       true,
     );
-  } catch {
-    precompilingExecutables.delete(executable);
+  } catch (error) {
     cleanupDir(stagingDir);
-    return;
+    return Promise.resolve({
+      error: createLaunchError(
+        sandboxMode,
+        'precompile',
+        error instanceof Error ? error.message : String(error),
+      ),
+      status: 'failed',
+    });
   }
   precompileProcs.add(proc);
+
+  const { promise, resolve } = createPromiseWithResolvers<PrecompileResult>();
+  const demand = sharedDemand ?? { background: true, waiters: 0 };
+  const job = { demand, proc, promise };
+  precompileJobs.set(executable, job);
 
   const precompileStderr: Buffer[] = [];
   let precompileStderrBytes = 0;
   let done = false;
-  const finish = (ok: boolean, code?: number | null) => {
+  const shouldRetryPrecompile = (
+    cancelled: boolean,
+    code?: number | null,
+  ): boolean => {
+    if (cancelled) {
+      return false;
+    }
+    const stderrText = Buffer.concat(precompileStderr).toString('utf8');
+    if (
+      sandboxMode === 'seatbelt' &&
+      isDarwinNestedSeatbeltFailure(code, stderrText)
+    ) {
+      return activateDarwinNestedSeatbeltFallback(executable);
+    }
+    if (
+      sandboxMode === 'bwrap-seccomp' &&
+      isLinuxBwrapUnavailableFailure(code, stderrText)
+    ) {
+      return activateLinuxSelfJailFallback(executable);
+    }
+    return false;
+  };
+  const finish = (ok: boolean, code?: number | null, spawnError?: Error) => {
     if (done) {
       return;
     }
     done = true;
     const cancelled = !precompileProcs.delete(proc);
-    precompilingExecutables.delete(executable);
+    if (precompileJobs.get(executable) === job) {
+      precompileJobs.delete(executable);
+    }
     if (cancelled || !ok) {
-      cleanupDir(stagingDir as string);
-      if (
-        !cancelled &&
-        launchedWithSeatbelt &&
-        isDarwinNestedSeatbeltFailure(
-          code,
-          Buffer.concat(precompileStderr).toString('utf8'),
-        ) &&
-        activateDarwinNestedSeatbeltFallback(executable)
-      ) {
-        startBackgroundPrecompile(executable);
+      cleanupDir(stagingDir);
+      if (shouldRetryPrecompile(cancelled, code)) {
+        // An explicit warmup may have joined after this child was spawned.
+        resolve(startBackgroundPrecompile(executable, demand));
+        return;
       }
+      const stderrDetail = Buffer.concat(precompileStderr).toString('utf8');
+      resolve(
+        cancelled
+          ? { reason: 'insufficient-capacity', status: 'skipped' }
+          : {
+              error: createLaunchError(
+                sandboxMode,
+                'precompile',
+                spawnError?.message ||
+                  stderrDetail ||
+                  `AOT precompiler exited with code ${code ?? 'unknown'}`,
+              ),
+              status: 'failed',
+            },
+      );
       return;
     }
     let publishedDir = targetDir;
-    if (!ephemeral && targetDir && base && stagingDir !== targetDir) {
+    if (!ephemeral && base && stagingDir !== targetDir) {
       try {
-        renameSync(stagingDir as string, targetDir);
-        activeTempDirs.delete(stagingDir as string);
+        renameSync(stagingDir, targetDir);
+        activeTempDirs.delete(stagingDir);
       } catch {
         if (isTrustedCacheDir(base, targetDir)) {
           // Another process published a valid cache concurrently.
-          cleanupDir(stagingDir as string);
+          cleanupDir(stagingDir);
         } else {
           // Existing target is corrupt/partial or locked (e.g. Windows EEXIST).
           // Attempt one safe replacement if we own it; otherwise keep our
@@ -1250,8 +1487,8 @@ function startBackgroundPrecompile(executable: string): void {
           if (isPrivateOwnedDirectory(targetDir)) {
             cleanupDir(targetDir);
             try {
-              renameSync(stagingDir as string, targetDir);
-              activeTempDirs.delete(stagingDir as string);
+              renameSync(stagingDir, targetDir);
+              activeTempDirs.delete(stagingDir);
               replaced = true;
             } catch {
               replaced = false;
@@ -1263,21 +1500,22 @@ function startBackgroundPrecompile(executable: string): void {
         }
       }
     }
-    if (publishedDir) {
-      readyCacheDirs.set(executable, publishedDir);
-      replenishStandby(executable, publishedDir);
-    }
+    readyCacheDirs.set(executable, publishedDir);
+    replenishStandby(executable, publishedDir);
+    resolve({ cache: 'compiled', status: 'ready' });
   };
 
-  proc.on('error', () => {
+  proc.on('error', error => {
     if (!proc.pid) {
-      finish(false);
+      finish(false, undefined, error);
     }
   });
   proc.once('close', code => finish(code === 0, code));
-  proc.unref();
-  if (proc.stderr) {
+  if (demand.waiters === 0) {
+    proc.unref();
     unrefStream(proc.stderr);
+  }
+  if (proc.stderr) {
     proc.stderr.on('data', (chunk: Buffer) => {
       if (precompileStderrBytes >= MAX_LAUNCH_STDERR_BYTES) {
         return;
@@ -1293,17 +1531,113 @@ function startBackgroundPrecompile(executable: string): void {
       // Diagnostic-only stream.
     });
   }
+  return promise;
+}
+
+async function waitForPrecompile(
+  executable: string,
+  signal: AbortSignal,
+): Promise<PrecompileResult> {
+  signal.throwIfAborted();
+  const demand = precompileJobs.get(executable)?.demand ?? {
+    background: false,
+    waiters: 0,
+  };
+  demand.waiters += 1;
+  try {
+    return await raceAgainstAbort(
+      startBackgroundPrecompile(executable, demand),
+      signal,
+    );
+  } finally {
+    demand.waiters -= 1;
+    const job = precompileJobs.get(executable);
+    if (job?.demand === demand && demand.waiters === 0) {
+      job.proc.unref();
+      unrefStream(job.proc.stderr);
+      if (!demand.background && precompileProcs.delete(job.proc)) {
+        precompileJobs.delete(executable);
+        stopBackgroundWorker(job.proc);
+      }
+    }
+  }
+}
+
+/** Check disk contents on explicit warmup, keeping ordinary cache hits cheap. */
+async function prepareCache(signal: AbortSignal): Promise<WarmupResult> {
+  const executable = runnerPath();
+  const cached = readyCacheDirs.get(executable);
+  if (cached && !hasCacheArtifact(cached)) {
+    invalidateCache(executable);
+  }
+  const ready = resolveReadyCacheDir(executable);
+  if (ready) {
+    replenishStandby(executable, ready);
+    return { cache: 'hit', status: 'ready' };
+  }
+  const budget = getStandbyWorkerBudget();
+  if (
+    budget > 0 &&
+    !precompileJobs.has(executable) &&
+    backgroundWorkerCount() >= budget
+  ) {
+    const draining = reclaimBackgroundWorkers(budget - 1);
+    if (draining) {
+      await raceAgainstAbort(draining, signal);
+    }
+  }
+  const result = await waitForPrecompile(executable, signal);
+  if (result.status === 'failed') {
+    throw result.error;
+  }
+  const published = readyCacheDirs.get(executable);
+  if (
+    result.status === 'ready' &&
+    (!published || !hasCacheArtifact(published))
+  ) {
+    invalidateCache(executable);
+    throw new RunError(
+      'AOT precompilation did not produce a cache.',
+      'RUN_WARMUP',
+      { phase: 'publication' },
+    );
+  }
+  return result;
+}
+
+export async function warmup(
+  options: WarmupOptions = {},
+): Promise<WarmupResult> {
+  const { abortSignal } = options;
+  if (abortSignal?.aborted) {
+    throw new RunAbortedError();
+  }
+  const timeoutMs = positiveInteger(
+    options.timeoutMs,
+    5000,
+    'warmup.timeoutMs',
+  );
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(new RunAbortedError());
+  abortSignal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => {
+    controller.abort(new RunTimeoutError(timeoutMs));
+  }, timeoutMs);
+  try {
+    return await prepareCache(controller.signal);
+  } finally {
+    clearTimeout(timer);
+    abortSignal?.removeEventListener('abort', onAbort);
+  }
 }
 
 function isClaimableStandby(entry: StandbyEntry): boolean {
-  const requireSeatbelt =
-    process.platform === 'darwin' && process.env.RUN_REQUIRE_SANDBOX === '1';
   if (
     entry.state !== 'warming' ||
     entry.claimedBySentinel !== undefined ||
     entry.earlyStdoutBytes !== 0 ||
     entry.stdinBytesWritten !== 0 ||
-    (requireSeatbelt && !entry.usedSeatbelt) ||
+    entry.sandboxMode !== getSandboxMode() ||
     claimedChildren.has(entry.proc)
   ) {
     return false;
@@ -1379,9 +1713,11 @@ export function createRuntimeWorker(): RuntimeWorker {
   let ready = false;
   let receivedFrame = false;
   let usedCache = false;
+  let sandboxMode: SandboxMode = 'none';
+  let launchMode: 'standby' | 'cache' | 'interpret' = 'interpret';
   let activeExecutable = '';
   let lastRunFrame: Buffer | undefined;
-  let retriedNestedSeatbelt = false;
+  let retriedLauncher = false;
   const retryRef: {
     start: ((runFrame: Buffer, sentinel: string) => void) | undefined;
   } = {
@@ -1409,16 +1745,85 @@ export function createRuntimeWorker(): RuntimeWorker {
       invalidateCache(activeExecutable);
       startBackgroundPrecompile(activeExecutable);
     }
-    const stderrDetail =
-      detail ??
-      sanitizeDiagnostic(Buffer.concat(stderrChunks).toString('utf8'));
-    events.emit('error', createLaunchError(stderrDetail || undefined));
+    const stderrDetail = detail ?? Buffer.concat(stderrChunks).toString('utf8');
+    events.emit(
+      'error',
+      createLaunchError(sandboxMode, 'worker', stderrDetail),
+    );
   };
   const fail = () => {
     if (!stopping) {
       events.emit('error', invalidFrame());
     }
   };
+
+  function retryFallbackLaunch(): void {
+    closeCode = undefined;
+    closeSignal = null;
+    stdoutEnded = false;
+    stdoutPaused = false;
+    reader = new FrameReader(limits);
+    stderrChunks = [];
+    stderrBytes = 0;
+    child = undefined;
+    queuedFrames.length = 0;
+    queueHead = 0;
+    drainingFrames = false;
+    expectedWorkerSeq = 1;
+    try {
+      if (lastRunFrame !== undefined && boundSentinel !== undefined) {
+        retryRef.start?.(lastRunFrame, boundSentinel);
+      }
+    } catch (error) {
+      launchFailure(
+        sanitizeDiagnostic(
+          error instanceof Error ? error.message : String(error),
+        ),
+        false,
+      );
+    }
+  }
+
+  function trySandboxFallbackRetry(stderrText: string): boolean {
+    if (
+      retriedLauncher ||
+      lastRunFrame === undefined ||
+      boundSentinel === undefined
+    ) {
+      return false;
+    }
+    if (
+      sandboxMode === 'seatbelt' &&
+      isDarwinNestedSeatbeltFailure(closeCode, stderrText)
+    ) {
+      if (activateDarwinNestedSeatbeltFallback(activeExecutable)) {
+        retriedLauncher = true;
+        retryFallbackLaunch();
+        return true;
+      }
+      launchFailure(
+        'Nested macOS Seatbelt sandbox blocked by RUN_REQUIRE_SANDBOX=1',
+        false,
+      );
+      return true;
+    }
+    if (
+      sandboxMode === 'bwrap-seccomp' &&
+      isLinuxBwrapUnavailableFailure(closeCode, stderrText)
+    ) {
+      if (activateLinuxSelfJailFallback(activeExecutable)) {
+        retriedLauncher = true;
+        retryFallbackLaunch();
+        return true;
+      }
+      launchFailure(
+        `RUN_REQUIRE_BWRAP=1 disallows fallback. ${stderrText}`,
+        false,
+      );
+      return true;
+    }
+    return false;
+  }
 
   function finalizeIfClosed() {
     if (closeCode === undefined || pendingQueuedCount() > 0) {
@@ -1429,42 +1834,7 @@ export function createRuntimeWorker(): RuntimeWorker {
         return;
       }
       const stderrText = Buffer.concat(stderrChunks).toString('utf8');
-      if (
-        !retriedNestedSeatbelt &&
-        lastRunFrame !== undefined &&
-        boundSentinel !== undefined &&
-        isDarwinNestedSeatbeltFailure(closeCode, stderrText)
-      ) {
-        if (activateDarwinNestedSeatbeltFallback(activeExecutable)) {
-          retriedNestedSeatbelt = true;
-          closeCode = undefined;
-          closeSignal = null;
-          stdoutEnded = false;
-          stdoutPaused = false;
-          reader = new FrameReader(limits);
-          stderrChunks = [];
-          stderrBytes = 0;
-          child = undefined;
-          queuedFrames.length = 0;
-          queueHead = 0;
-          drainingFrames = false;
-          expectedWorkerSeq = 1;
-          try {
-            retryRef.start?.(lastRunFrame, boundSentinel);
-          } catch (error) {
-            launchFailure(
-              sanitizeDiagnostic(
-                error instanceof Error ? error.message : String(error),
-              ),
-              false,
-            );
-          }
-          return;
-        }
-        launchFailure(
-          'Nested macOS Seatbelt sandbox blocked by RUN_REQUIRE_SANDBOX=1',
-          false,
-        );
+      if (trySandboxFallbackRetry(stderrText)) {
         return;
       }
       // Do not blame the AOT cache when a child died by signal (e.g. external SIGKILL).
@@ -1510,6 +1880,14 @@ export function createRuntimeWorker(): RuntimeWorker {
     if (!receivedFrame) {
       receivedFrame = true;
       lastRunFrame = undefined;
+      if (envelope.type === 'started' && workerStarted.hasSubscribers) {
+        workerStarted.publish({
+          invocationId: boundInvocationId,
+          launchMode,
+          retriedLauncher,
+          sandboxMode,
+        });
+      }
       if (usedCache && activeExecutable && stderrBytes > 0) {
         const startupStderr = Buffer.concat(stderrChunks).toString('utf8');
         if (startupStderr.includes('run-aot-cache-miss')) {
@@ -1711,6 +2089,8 @@ export function createRuntimeWorker(): RuntimeWorker {
     if (cacheDir) {
       usedCache = true;
       if (standby) {
+        ({ sandboxMode } = standby);
+        launchMode = 'standby';
         stderrChunks = standby.stderrChunks.map(chunk => Buffer.from(chunk));
         ({ stderrBytes } = standby);
         standby.stdinBytesWritten += runFrame.length;
@@ -1722,7 +2102,12 @@ export function createRuntimeWorker(): RuntimeWorker {
         setImmediate(() => replenishStandby(executable, cacheDir));
         return;
       }
-      const proc = spawnRunner(executable, { cacheDir, mode: 'run' });
+      sandboxMode = getSandboxMode();
+      launchMode = 'cache';
+      const proc = spawnRunner(executable, sandboxMode, {
+        cacheDir,
+        mode: 'run',
+      });
       if (claimedChildren.has(proc)) {
         throw invalidFrame();
       }
@@ -1737,7 +2122,9 @@ export function createRuntimeWorker(): RuntimeWorker {
     // Wizer-snapshotted interpreter (~25 ms, zero compilation wait) while
     // building the persistent AOT cache in the background for subsequent calls.
     usedCache = false;
-    const proc = spawnRunner(executable, { mode: 'interpret' });
+    sandboxMode = getSandboxMode();
+    launchMode = 'interpret';
+    const proc = spawnRunner(executable, sandboxMode, { mode: 'interpret' });
     if (claimedChildren.has(proc)) {
       throw invalidFrame();
     }
