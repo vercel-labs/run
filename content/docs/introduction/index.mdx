@@ -22,8 +22,8 @@ capabilities available inside the sandbox.
 The sandbox can only interact with the outside world through the host functions
 you provide. Arguments and return values are serialized across the sandbox
 boundary, and every invocation uses a fresh QuickJS context inside a new
-process. Linux requires Bubblewrap and user namespaces. Windows and macOS do
-not provide the Linux jail.
+process. See [sandbox isolation](/docs/foundations/sandbox#isolation) for
+Linux launcher selection and platform-specific requirements.
 
 A host function can also interrupt execution when the workflow needs an
 approval or an authentication step. The run resumes from a signed continuation

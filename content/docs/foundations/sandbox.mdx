@@ -82,11 +82,33 @@ Every invocation receives a separate QuickJS context with its own global
 objects and values. The context is disposed when the invocation finishes, so
 guest state does not persist between invocations.
 
-Processes are never pooled. Linux requires Bubblewrap at `/usr/bin/bwrap` and
-user namespace support. The launcher exposes the read-only executable and IPC
-pipes, without a network relay or writable scratch space. It fails if the jail
-cannot start. Windows and macOS have process separation but no equivalent OS
-jail. None of these paths provides a VM or per-tenant resource quotas.
+Each worker handles one invocation. A standby process can load the runtime
+in advance, but a process that has handled guest code is never reused.
+macOS uses Seatbelt and Windows uses AppContainer. For mutually untrusted
+tenants, choose a separate VM boundary and enforce per-tenant quotas.
+
+### Linux launcher policy
+
+By default, `run` launches `/usr/bin/bwrap` with separate user, mount, PID
+and network namespaces. The runner and compilation cache are mounted
+read-only for guest invocations.
+
+On AWS Lambda (detected via `AWS_LAMBDA_FUNCTION_NAME`) or when Bubblewrap
+is absent, `run` selects the built-in `--jail` launcher. A recognized
+namespace permission or support failure can also switch the process to
+this launcher. A foreground launch can retry once, before receiving its
+first worker message. Other startup failures propagate to the caller.
+
+The built-in jail shares the host user identity and namespaces. When the
+kernel supports Landlock, the precompiler can write to its staging directory,
+cached workers can read the cache, and interpreter workers receive no
+filesystem grants. When Landlock is unavailable, these additional filesystem
+restrictions are absent. Both launchers require seccomp filtering at startup
+and a stricter syscall allowlist before guest code runs.
+
+If your deployment requires namespace isolation, set `RUN_REQUIRE_BWRAP=1`
+before starting the application. This disables fallback for foreground
+workers, precompilation and standbys, including on Lambda.
 
 ## Trust
 

@@ -57,25 +57,30 @@ should use Vercel Sandbox.
 ## Runtime requirements
 
 The package ships native executables for Linux, Windows and macOS on x64 and
-arm64. On Linux, workers run inside `/usr/bin/bwrap` (Bubblewrap with
-`--disable-userns`, unprivileged user/network/PID namespaces) with stacked
-outer + inner `seccomp(TSYNC)` filters and W^X enforcement when available; on
-environments without `/usr/bin/bwrap` or user namespaces (such as AWS Lambda
-and restricted containers), workers automatically use the built-in `--jail`
-mode (`PR_SET_PDEATHSIG`, `PR_SET_DUMPABLE=0`, `setsid`, `chdir("/")`,
-rlimits, opportunistic Landlock LSM on kernel >= 5.13, and stacked outer +
-inner `seccomp(TSYNC)` with W^X enforcement) unless `RUN_REQUIRE_BWRAP=1` is
-set. If jail setup fails, execution fails closed. macOS confines workers via
-`/usr/bin/sandbox-exec` (Seatbelt) and in-process rlimits (`PT_DENY_ATTACH`),
-automatically inheriting an outer Seatbelt sandbox when nested unless
-`RUN_REQUIRE_SANDBOX=1` is set. Windows confines workers via a 0-capability
-AppContainer, Job Object, Process Mitigation Policies, and post-AOT ACG W^X
-enforcement. Call `await warmup()` during serverless init (e.g., AWS Lambda
-Init) to precompile the AOT cache ahead of the first request. Set
-`RUN_STANDBY_WORKERS=0` to disable pre-warmed one-shot standby processes
-(default `4` on servers, `1` on Lambda > 512 MB, `0` on Lambda <= 512 MB, max
-`8`). Do not treat process-level containment as equivalent to VM-level
-isolation for hostile multi-tenancy.
+arm64. Linux uses two layers of seccomp filtering and enforces W^X before
+guest execution. Choose the Linux isolation policy at process startup.
+
+- By default, `run` uses Bubblewrap at `/usr/bin/bwrap` with user, mount, PID
+  and network namespaces. On AWS Lambda or when Bubblewrap is absent, it
+  selects the built-in `--jail` launcher. A recognized namespace permission
+  or support error during startup also switches the process to this launcher.
+- Set `RUN_REQUIRE_BWRAP=1` to require Bubblewrap for every Linux worker.
+  Execution fails if Bubblewrap cannot start.
+
+The built-in jail shares the host namespaces and user identity. It applies
+resource limits and uses Landlock for filesystem restrictions when available.
+Both launchers require successful seccomp setup for guest execution. Use
+VM-level isolation for hostile multi-tenancy.
+
+macOS uses Seatbelt and process limits. Nested workers may inherit an outer
+Seatbelt sandbox unless `RUN_REQUIRE_SANDBOX=1` is set. Windows uses a
+zero-capability AppContainer, a Job Object, process mitigation policies and
+post-AOT ACG enforcement.
+
+Call `await warmup()` during serverless initialization to prepare the AOT
+cache when capacity permits. Set `RUN_STANDBY_WORKERS=0` to disable pristine
+one-shot standbys. The default limit is 4 on servers, 1 on Lambda above
+512 MB and 0 on smaller Lambda configurations, with a maximum of 8.
 
 Keep the installed package alongside bundled server code, or copy the matching
 `dist/bin/run-<platform>-<arch>` executable (`.exe` on Windows) into `../bin`
@@ -111,7 +116,7 @@ package type-checking, and native artifact verification after the shared build.
 The Native runtime workflow in GitHub Actions runs the source and package suites
 on macOS and Windows, and the full Node.js 20.19, 22, 24 and Bun matrix on
 Ubuntu. The Ubuntu job installs Bubblewrap and runs the tests on the same
-machine, since the Linux runner requires `/usr/bin/bwrap` and user namespaces.
+machine to exercise the namespace-based launcher.
 
 Run the matrix locally with `pnpm test:matrix`. It shares one package build
 and runs one runtime at a time to bound CPU and memory use. The private

@@ -22,7 +22,6 @@ import { assertMainToWorkerMessage } from './protocol-validation.js';
 import type { MainToWorkerMessage, WorkerRunMessage } from './protocol.js';
 
 const {
-  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -337,34 +336,40 @@ const BWRAP_NAMESPACE_ERRORS = [
 ];
 
 let darwinNestedSeatbelt = false;
-let linuxSelfJailActive = false;
-let linuxBwrapProbed = false;
+type LinuxSandbox = 'bwrap-seccomp' | 'linux-seccomp';
+let automaticLinuxSandbox: LinuxSandbox | undefined;
 
 function isLambdaEnvironment(): boolean {
   return Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
 }
 
-function shouldUseLinuxSelfJail(): boolean {
-  if (process.platform !== 'linux' || process.env.RUN_REQUIRE_BWRAP === '1') {
-    return false;
+function detectLinuxSandbox(): LinuxSandbox {
+  if (isLambdaEnvironment()) {
+    return 'linux-seccomp';
   }
-  if (linuxSelfJailActive) {
-    return true;
-  }
-  if (!linuxBwrapProbed) {
-    linuxBwrapProbed = true;
-    if (isLambdaEnvironment() || !existsSync('/usr/bin/bwrap')) {
-      linuxSelfJailActive = true;
-      return true;
+  try {
+    if (!lstatSync('/usr/bin/bwrap', { throwIfNoEntry: false })) {
+      return 'linux-seccomp';
     }
+  } catch {
+    // Let spawn report access and I/O errors. Only absence permits fallback.
   }
-  return false;
+  return 'bwrap-seccomp';
+}
+
+function linuxSandbox(): LinuxSandbox {
+  // Check strict policy even after a previous automatic selection.
+  if (process.env.RUN_REQUIRE_BWRAP === '1') {
+    return 'bwrap-seccomp';
+  }
+  automaticLinuxSandbox ??= detectLinuxSandbox();
+  return automaticLinuxSandbox;
 }
 
 /** @internal */
 export function getSandboxMode(): string {
   if (process.platform === 'linux') {
-    return shouldUseLinuxSelfJail() ? 'linux-seccomp' : 'bwrap-seccomp';
+    return linuxSandbox();
   }
   if (process.platform === 'darwin') {
     return darwinNestedSeatbelt ? 'darwin-nested-inherited' : 'seatbelt';
@@ -641,7 +646,8 @@ function spawnRunner(
   options: LaunchCommandOptions,
   ignoreStdio = false,
 ): ChildProcess {
-  const useLinuxSelfJail = shouldUseLinuxSelfJail();
+  const useLinuxSelfJail =
+    process.platform === 'linux' && linuxSandbox() === 'linux-seccomp';
   const useOuterSeccomp =
     process.platform === 'linux' &&
     !useLinuxSelfJail &&
@@ -1078,8 +1084,7 @@ function activateLinuxSelfJailFallback(executable: string): boolean {
   if (process.env.RUN_REQUIRE_BWRAP === '1') {
     return false;
   }
-  linuxSelfJailActive = true;
-  linuxBwrapProbed = true;
+  automaticLinuxSandbox = 'linux-seccomp';
   discardStandbyPool(executable);
   return true;
 }
@@ -1105,7 +1110,8 @@ function invalidateCache(executable: string, removeCorruptDir = false): void {
 
 function spawnStandby(executable: string, cacheDir: string): void {
   ensureExitCleanup();
-  const usedBwrap = process.platform === 'linux' && !shouldUseLinuxSelfJail();
+  const usedBwrap =
+    process.platform === 'linux' && linuxSandbox() === 'bwrap-seccomp';
   const usedSeatbelt =
     process.platform === 'darwin' &&
     (!darwinNestedSeatbelt || process.env.RUN_REQUIRE_SANDBOX === '1');
@@ -1335,7 +1341,7 @@ function startBackgroundPrecompile(
   ensureExitCleanup();
 
   const launchedWithBwrap =
-    process.platform === 'linux' && !shouldUseLinuxSelfJail();
+    process.platform === 'linux' && linuxSandbox() === 'bwrap-seccomp';
   const launchedWithSeatbelt =
     process.platform === 'darwin' &&
     !darwinNestedSeatbelt &&
@@ -1513,8 +1519,9 @@ export async function warmup(): Promise<WarmupResult> {
 }
 
 function isClaimableStandby(entry: StandbyEntry): boolean {
-  const requireBwrap =
-    process.platform === 'linux' && process.env.RUN_REQUIRE_BWRAP === '1';
+  const incompatibleLinuxSandbox =
+    process.platform === 'linux' &&
+    entry.usedBwrap !== (linuxSandbox() === 'bwrap-seccomp');
   const requireSeatbelt =
     process.platform === 'darwin' && process.env.RUN_REQUIRE_SANDBOX === '1';
   if (
@@ -1522,7 +1529,7 @@ function isClaimableStandby(entry: StandbyEntry): boolean {
     entry.claimedBySentinel !== undefined ||
     entry.earlyStdoutBytes !== 0 ||
     entry.stdinBytesWritten !== 0 ||
-    (requireBwrap && !entry.usedBwrap) ||
+    incompatibleLinuxSandbox ||
     (requireSeatbelt && !entry.usedSeatbelt) ||
     claimedChildren.has(entry.proc)
   ) {
@@ -1975,7 +1982,7 @@ export function createRuntimeWorker(): RuntimeWorker {
         return;
       }
       launchedWithBwrap =
-        process.platform === 'linux' && !shouldUseLinuxSelfJail();
+        process.platform === 'linux' && linuxSandbox() === 'bwrap-seccomp';
       const proc = spawnRunner(executable, { cacheDir, mode: 'run' });
       if (claimedChildren.has(proc)) {
         throw invalidFrame();
@@ -1992,7 +1999,7 @@ export function createRuntimeWorker(): RuntimeWorker {
     // building the persistent AOT cache in the background for subsequent calls.
     usedCache = false;
     launchedWithBwrap =
-      process.platform === 'linux' && !shouldUseLinuxSelfJail();
+      process.platform === 'linux' && linuxSandbox() === 'bwrap-seccomp';
     const proc = spawnRunner(executable, { mode: 'interpret' });
     if (claimedChildren.has(proc)) {
       throw invalidFrame();
