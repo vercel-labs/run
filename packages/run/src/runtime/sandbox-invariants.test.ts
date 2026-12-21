@@ -1097,14 +1097,15 @@ describe('macOS Seatbelt and Windows --jail launch invariants', () => {
 
   it('wraps Linux self-jail launches (Lambda / no-bwrap) with --jail before mode flags', () => {
     const exe = '/var/task/node_modules/run/dist/bin/run-linux-x64';
+    const jail = ['--jail', '--parent-pid', String(process.pid)];
     expect(launchCommand('linux', exe, { linuxSelfJail: true })).toEqual({
-      args: ['--jail'],
+      args: jail,
       command: exe,
     });
     expect(
       launchCommand('linux', exe, { linuxSelfJail: true, mode: 'interpret' }),
     ).toEqual({
-      args: ['--jail', '--interpret'],
+      args: [...jail, '--interpret'],
       command: exe,
     });
     expect(
@@ -1114,7 +1115,7 @@ describe('macOS Seatbelt and Windows --jail launch invariants', () => {
         mode: 'run',
       }),
     ).toEqual({
-      args: ['--jail', '--cache', '/tmp/run-aot-993/key'],
+      args: [...jail, '--cache', '/tmp/run-aot-993/key'],
       command: exe,
     });
     expect(
@@ -1124,7 +1125,7 @@ describe('macOS Seatbelt and Windows --jail launch invariants', () => {
         mode: 'precompile',
       }),
     ).toEqual({
-      args: ['--jail', '--precompile', '/tmp/run-aot-993/staging-1'],
+      args: [...jail, '--precompile', '/tmp/run-aot-993/staging-1'],
       command: exe,
     });
   });

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -508,16 +509,20 @@ func serve(r io.Reader, out io.Writer, cfg serveConfig) error {
 func main() {
 	cfg := serveConfig{sandboxed: true, fastExit: true, enforceOneShot: true}
 	args := os.Args[1:]
-	linuxSelfJail := false
+	expectedParentPID := 0
 	if len(args) >= 1 && args[0] == "--jail" {
 		if runtime.GOOS == "windows" {
 			os.Exit(runWindowsJail(args[1:]))
 		}
-		if runtime.GOOS != "linux" {
+		if runtime.GOOS != "linux" || len(args) < 3 || args[1] != "--parent-pid" {
 			os.Exit(2)
 		}
-		linuxSelfJail = true
-		args = args[1:]
+		pid, err := strconv.Atoi(args[2])
+		if err != nil || pid <= 0 {
+			os.Exit(2)
+		}
+		expectedParentPID = pid
+		args = args[3:]
 	}
 	mode := "run"
 	precompileDir := ""
@@ -529,7 +534,7 @@ func main() {
 			mode = "interpret"
 			cfg.interpret = true
 		case "--source-digest":
-			if linuxSelfJail {
+			if expectedParentPID != 0 {
 				os.Exit(2)
 			}
 			fmt.Println(sourceDigest)
@@ -550,7 +555,7 @@ func main() {
 	default:
 		os.Exit(2)
 	}
-	if linuxSelfJail {
+	if expectedParentPID != 0 {
 		targetDir := cfg.cacheDir
 		if mode == "precompile" {
 			targetDir = precompileDir
@@ -568,7 +573,7 @@ func main() {
 			}
 			targetDir = absDir
 		}
-		if err := prepareLinuxSelfJail(mode, targetDir); err != nil {
+		if err := prepareLinuxSelfJail(mode, targetDir, expectedParentPID); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

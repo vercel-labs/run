@@ -56,7 +56,14 @@ func TestLinuxSelfJailSubprocessHelper(t *testing.T) {
 		return
 	}
 	cacheDir := os.Getenv("RUN_TEST_LINUX_JAIL_CACHE")
-	if err := prepareLinuxSelfJail(mode, cacheDir); err != nil {
+	if mode == "wrong-parent" {
+		err := prepareLinuxSelfJail("precompile", cacheDir, os.Getpid())
+		if err == nil || err.Error() != "parent process exited before self-jail armed" {
+			t.Fatalf("expected parent mismatch before precompilation, got %v", err)
+		}
+		return
+	}
+	if err := prepareLinuxSelfJail(mode, cacheDir, os.Getppid()); err != nil {
 		t.Fatalf("prepareLinuxSelfJail(%q) failed: %v", mode, err)
 	}
 	wd, err := os.Getwd()
@@ -106,6 +113,14 @@ func TestLinuxSelfJailSubprocessHelper(t *testing.T) {
 }
 
 func TestLinuxSelfJailEnforcement(t *testing.T) {
+	t.Run("wrong-parent", func(t *testing.T) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestLinuxSelfJailSubprocessHelper$")
+		cmd.Env = append(os.Environ(), "RUN_TEST_LINUX_JAIL_MODE=wrong-parent")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("linux self-jail parent check failed: %v\n%s", err, out)
+		}
+	})
+
 	t.Run("interpret", func(t *testing.T) {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestLinuxSelfJailSubprocessHelper$")
 		cmd.Env = append(os.Environ(), "RUN_TEST_LINUX_JAIL_MODE=interpret")

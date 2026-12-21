@@ -641,7 +641,12 @@ export function launchCommand(
   if (platform === 'linux') {
     if (linuxSelfJail) {
       return {
-        args: ['--jail', ...buildModeArgs(mode, cacheDir)],
+        args: [
+          '--jail',
+          '--parent-pid',
+          String(process.pid),
+          ...buildModeArgs(mode, cacheDir),
+        ],
         command: executable,
       };
     }

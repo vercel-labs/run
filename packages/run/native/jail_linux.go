@@ -182,14 +182,13 @@ func closeInheritedFDs() error {
 // restricted containers). It runs at process startup before precompiling or
 // loading the AOT cache; hardenProcess() then stacks the stricter inner
 // syscall allowlist + W^X filter before any untrusted guest JS executes.
-func prepareLinuxSelfJail(mode, absCacheDir string) error {
-	ppid := os.Getppid()
+func prepareLinuxSelfJail(mode, absCacheDir string, expectedParentPID int) error {
 	if errno := allThreadsSyscallOrCurrent(syscall.SYS_PRCTL, prSetPdeathsig, uintptr(syscall.SIGKILL), 0); errno != 0 {
 		return fmt.Errorf("prctl(PR_SET_PDEATHSIG): %w", errno)
 	}
-	// Close the fork/exec race: if our parent already exited before PDEATHSIG
-	// was armed, abort immediately instead of running orphaned.
-	if os.Getppid() != ppid {
+	// The launcher supplied its PID before spawn. Even the first getppid in
+	// this process could already see a reaper if the launcher exited early.
+	if os.Getppid() != expectedParentPID {
 		return fmt.Errorf("parent process exited before self-jail armed")
 	}
 	if err := closeInheritedFDs(); err != nil {
