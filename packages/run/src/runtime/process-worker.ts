@@ -699,10 +699,12 @@ function spawnRunner(
 
 const readyCacheDirs = new Map<string, string>();
 type PrecompileResult = WarmupResult | { status: 'failed'; detail: string };
-const precompilePromises = new Map<
-  string,
-  { proc: ChildProcess; promise: Promise<PrecompileResult> }
->();
+interface PrecompileJob {
+  proc: ChildProcess;
+  promise: Promise<PrecompileResult>;
+  keepRef: boolean;
+}
+const precompileJobs = new Map<string, PrecompileJob>();
 const binaryHashes = new Map<string, string>();
 const activeTempDirs = new Set<string>();
 let precompileProcs = new Set<ChildProcess>();
@@ -1315,9 +1317,10 @@ function startBackgroundPrecompile(
   executable: string,
   keepRef = false,
 ): Promise<PrecompileResult> {
-  const existing = precompilePromises.get(executable);
+  const existing = precompileJobs.get(executable);
   if (existing) {
-    if (keepRef) {
+    if (keepRef && !existing.keepRef) {
+      existing.keepRef = true;
       existing.proc.ref();
       refStream(existing.proc.stderr);
     }
@@ -1370,7 +1373,8 @@ function startBackgroundPrecompile(
   precompileProcs.add(proc);
 
   const { promise, resolve } = createPromiseWithResolvers<PrecompileResult>();
-  precompilePromises.set(executable, { proc, promise });
+  const job = { keepRef, proc, promise };
+  precompileJobs.set(executable, job);
 
   const precompileStderr: Buffer[] = [];
   let precompileStderrBytes = 0;
@@ -1400,11 +1404,12 @@ function startBackgroundPrecompile(
     }
     done = true;
     const cancelled = !precompileProcs.delete(proc);
-    precompilePromises.delete(executable);
+    precompileJobs.delete(executable);
     if (cancelled || !ok) {
       cleanupDir(stagingDir);
       if (shouldRetryPrecompile(cancelled, code)) {
-        resolve(startBackgroundPrecompile(executable, keepRef));
+        // An explicit warmup may have joined after this child was spawned.
+        resolve(startBackgroundPrecompile(executable, job.keepRef));
         return;
       }
       const stderrDetail = sanitizeDiagnostic(
@@ -1505,7 +1510,7 @@ export async function warmup(): Promise<WarmupResult> {
   const budget = getStandbyWorkerBudget();
   if (
     budget > 0 &&
-    !precompilePromises.has(executable) &&
+    !precompileJobs.has(executable) &&
     backgroundWorkerCount() >= budget
   ) {
     const draining = reclaimBackgroundWorkers(budget - 1);
