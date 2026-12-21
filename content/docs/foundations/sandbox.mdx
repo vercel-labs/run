@@ -98,6 +98,8 @@ is absent, `run` selects the built-in `--jail` launcher. A recognized
 namespace permission or support failure can also switch the process to
 this launcher. A foreground launch can retry once, before receiving its
 first worker message. Other startup failures propagate to the caller.
+Outside Lambda, the first launch using the built-in jail emits a
+`RUN_BWRAP_FALLBACK` process warning.
 
 The built-in jail shares the host user identity and namespaces. When the
 kernel supports Landlock, the precompiler can write to its staging directory,

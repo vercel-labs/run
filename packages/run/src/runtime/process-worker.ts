@@ -365,6 +365,7 @@ const BWRAP_NAMESPACE_ERRORS = [
 
 let darwinNestedSeatbelt = false;
 let automaticLinuxSandbox: LinuxSandbox | undefined;
+let warnedAboutLinuxFallback = false;
 
 function isLambdaEnvironment(): boolean {
   return Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
@@ -676,6 +677,19 @@ function spawnRunner(
   options: LaunchCommandOptions,
   ignoreStdio = false,
 ): ChildProcess {
+  // Warn on actual launches, including precompile and standby, never on a
+  // diagnostics query. Lambda selects this launcher by design.
+  if (
+    sandboxMode === 'linux-seccomp' &&
+    !warnedAboutLinuxFallback &&
+    !isLambdaEnvironment()
+  ) {
+    warnedAboutLinuxFallback = true;
+    process.emitWarning(
+      'Bubblewrap is unavailable. The built-in Linux jail shares the host user and namespaces. Set RUN_REQUIRE_BWRAP=1 to require namespace isolation.',
+      { code: 'RUN_BWRAP_FALLBACK' },
+    );
+  }
   const useOuterSeccomp =
     sandboxMode === 'bwrap-seccomp' && outerSeccompFilter !== undefined;
   const { command, args } = launchCommand(process.platform, executable, {

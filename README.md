@@ -64,6 +64,7 @@ guest execution. Choose the Linux isolation policy at process startup.
   and network namespaces. On AWS Lambda or when Bubblewrap is absent, it
   selects the built-in `--jail` launcher. A recognized namespace permission
   or support error during startup also switches the process to this launcher.
+  Outside Lambda, the first built-in launch emits a `RUN_BWRAP_FALLBACK` warning.
 - Set `RUN_REQUIRE_BWRAP=1` to require Bubblewrap for every Linux worker.
   Execution fails if Bubblewrap cannot start.
 
