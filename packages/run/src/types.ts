@@ -61,6 +61,13 @@ export interface RunModuleLoader {
 /** @internal */
 export type HostFunctionManifest = ReadonlyMap<string, ReadonlySet<string>>;
 
+export interface WarmupOptions {
+  /** Cancel this caller's wait for compilation. */
+  abortSignal?: AbortSignal;
+  /** Maximum time to wait for capacity reclamation and compilation. Defaults to 5,000 ms. */
+  timeoutMs?: number;
+}
+
 /** Outcome of preparing the native compilation cache. */
 export type WarmupResult =
   /** The cache contains an artifact. Workers check compatibility on load. */

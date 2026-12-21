@@ -18,6 +18,7 @@ import type {
   Runner,
   RunnerOptions,
   SyncHostFunctions,
+  WarmupOptions,
   WarmupResult,
 } from './types.js';
 
@@ -372,4 +373,5 @@ export const run = async <OUTPUT = unknown>(
  * A ready result describes the cache. Standby startup is best effort and
  * can still be in progress when this promise settles.
  */
-export const warmup = (): Promise<WarmupResult> => warmupRuntime();
+export const warmup = (options?: WarmupOptions): Promise<WarmupResult> =>
+  warmupRuntime(options);

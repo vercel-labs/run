@@ -44,5 +44,6 @@ export type {
   Runner,
   RunnerOptions,
   RunResult,
+  WarmupOptions,
   WarmupResult,
 } from './types.js';

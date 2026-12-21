@@ -10,10 +10,14 @@ import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   MAX_SERIALIZED_ERROR_BYTES,
+  RunAbortedError,
   RunBridgeLimitError,
   RunProtocolError,
+  RunTimeoutError,
 } from '../errors.js';
-import type { WarmupResult } from '../types.js';
+import { raceAgainstAbort } from '../host-function-invocation.js';
+import type { WarmupOptions, WarmupResult } from '../types.js';
+import { positiveInteger } from '../utils/options.js';
 import { createPromiseWithResolvers } from '../utils/promise-with-resolvers.js';
 import { parseJson } from '../utils/parse-json.js';
 import { wrapUserCode } from './guest-sources.js';
@@ -699,10 +703,15 @@ function spawnRunner(
 
 const readyCacheDirs = new Map<string, string>();
 type PrecompileResult = WarmupResult | { status: 'failed'; detail: string };
+// Shared across retries so a waiter always releases the current child.
+interface PrecompileDemand {
+  background: boolean;
+  waiters: number;
+}
 interface PrecompileJob {
   proc: ChildProcess;
   promise: Promise<PrecompileResult>;
-  keepRef: boolean;
+  demand: PrecompileDemand;
 }
 const precompileJobs = new Map<string, PrecompileJob>();
 const binaryHashes = new Map<string, string>();
@@ -1315,14 +1324,15 @@ function createStagingCacheDirs(executable: string):
 
 function startBackgroundPrecompile(
   executable: string,
-  keepRef = false,
+  sharedDemand?: PrecompileDemand,
 ): Promise<PrecompileResult> {
   const existing = precompileJobs.get(executable);
   if (existing) {
-    if (keepRef && !existing.keepRef) {
-      existing.keepRef = true;
+    if (sharedDemand) {
       existing.proc.ref();
       refStream(existing.proc.stderr);
+    } else {
+      existing.demand.background = true;
     }
     return existing.promise;
   }
@@ -1373,7 +1383,8 @@ function startBackgroundPrecompile(
   precompileProcs.add(proc);
 
   const { promise, resolve } = createPromiseWithResolvers<PrecompileResult>();
-  const job = { keepRef, proc, promise };
+  const demand = sharedDemand ?? { background: true, waiters: 0 };
+  const job = { demand, proc, promise };
   precompileJobs.set(executable, job);
 
   const precompileStderr: Buffer[] = [];
@@ -1404,12 +1415,14 @@ function startBackgroundPrecompile(
     }
     done = true;
     const cancelled = !precompileProcs.delete(proc);
-    precompileJobs.delete(executable);
+    if (precompileJobs.get(executable) === job) {
+      precompileJobs.delete(executable);
+    }
     if (cancelled || !ok) {
       cleanupDir(stagingDir);
       if (shouldRetryPrecompile(cancelled, code)) {
         // An explicit warmup may have joined after this child was spawned.
-        resolve(startBackgroundPrecompile(executable, job.keepRef));
+        resolve(startBackgroundPrecompile(executable, demand));
         return;
       }
       const stderrDetail = sanitizeDiagnostic(
@@ -1470,13 +1483,11 @@ function startBackgroundPrecompile(
     }
   });
   proc.once('close', code => finish(code === 0, code));
-  if (!keepRef) {
+  if (demand.waiters === 0) {
     proc.unref();
+    unrefStream(proc.stderr);
   }
   if (proc.stderr) {
-    if (!keepRef) {
-      unrefStream(proc.stderr);
-    }
     proc.stderr.on('data', (chunk: Buffer) => {
       if (precompileStderrBytes >= MAX_LAUNCH_STDERR_BYTES) {
         return;
@@ -1495,8 +1506,37 @@ function startBackgroundPrecompile(
   return promise;
 }
 
+async function waitForPrecompile(
+  executable: string,
+  signal: AbortSignal,
+): Promise<PrecompileResult> {
+  signal.throwIfAborted();
+  const demand = precompileJobs.get(executable)?.demand ?? {
+    background: false,
+    waiters: 0,
+  };
+  demand.waiters += 1;
+  try {
+    return await raceAgainstAbort(
+      startBackgroundPrecompile(executable, demand),
+      signal,
+    );
+  } finally {
+    demand.waiters -= 1;
+    const job = precompileJobs.get(executable);
+    if (job?.demand === demand && demand.waiters === 0) {
+      job.proc.unref();
+      unrefStream(job.proc.stderr);
+      if (!demand.background && precompileProcs.delete(job.proc)) {
+        precompileJobs.delete(executable);
+        stopBackgroundWorker(job.proc);
+      }
+    }
+  }
+}
+
 /** Check disk contents on explicit warmup, keeping ordinary cache hits cheap. */
-export async function warmup(): Promise<WarmupResult> {
+async function prepareCache(signal: AbortSignal): Promise<WarmupResult> {
   const executable = runnerPath();
   const cached = readyCacheDirs.get(executable);
   if (cached && !hasCacheArtifact(cached)) {
@@ -1515,10 +1555,10 @@ export async function warmup(): Promise<WarmupResult> {
   ) {
     const draining = reclaimBackgroundWorkers(budget - 1);
     if (draining) {
-      await draining;
+      await raceAgainstAbort(draining, signal);
     }
   }
-  const result = await startBackgroundPrecompile(executable, true);
+  const result = await waitForPrecompile(executable, signal);
   if (result.status === 'failed') {
     throw createLaunchError(result.detail);
   }
@@ -1531,6 +1571,32 @@ export async function warmup(): Promise<WarmupResult> {
     throw createLaunchError('AOT cache precompilation did not produce a cache');
   }
   return result;
+}
+
+export async function warmup(
+  options: WarmupOptions = {},
+): Promise<WarmupResult> {
+  const { abortSignal } = options;
+  if (abortSignal?.aborted) {
+    throw new RunAbortedError();
+  }
+  const timeoutMs = positiveInteger(
+    options.timeoutMs,
+    5000,
+    'warmup.timeoutMs',
+  );
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(new RunAbortedError());
+  abortSignal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => {
+    controller.abort(new RunTimeoutError(timeoutMs));
+  }, timeoutMs);
+  try {
+    return await prepareCache(controller.signal);
+  } finally {
+    clearTimeout(timer);
+    abortSignal?.removeEventListener('abort', onAbort);
+  }
 }
 
 function isClaimableStandby(entry: StandbyEntry): boolean {
