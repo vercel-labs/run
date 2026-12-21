@@ -96,9 +96,9 @@ read-only for guest invocations.
 On AWS Lambda or when Bubblewrap is absent, `run` selects the built-in
 `--jail` launcher. It detects Lambda by `AWS_LAMBDA_FUNCTION_NAME` or a
 Lambda runtime identifier such as `AWS_Lambda_nodejs22.x` in
-`AWS_EXECUTION_ENV`. A recognized
-namespace permission or support failure can also switch the process to
-this launcher. A foreground launch can retry once, before receiving its
+`AWS_EXECUTION_ENV`. A recognized namespace permission or support failure
+can also switch the process to this launcher. A foreground launch can
+retry once, before receiving its
 first worker message. Other startup failures propagate to the caller.
 Outside Lambda, the first launch using the built-in jail emits a
 `RUN_BWRAP_FALLBACK` process warning.
@@ -106,11 +106,14 @@ Outside Lambda, the first launch using the built-in jail emits a
 The built-in jail shares the host user identity and namespaces. At startup
 it uses `/proc/self/fd` to close inherited descriptors other than standard
 input, output and error. Startup fails if it cannot inspect the descriptors.
-When the kernel supports Landlock, the precompiler can write to its staging directory,
-cached workers can read the cache, and interpreter workers receive no
-filesystem grants. When Landlock is unavailable, these additional filesystem
-restrictions are absent. Both launchers require seccomp filtering at startup
-and a stricter syscall allowlist before guest code runs.
+
+When Landlock is available, the precompiler can write to its staging
+directory, cached workers can read the cache, and interpreter workers receive
+no filesystem grants. If a cache disappears before launch, the worker can
+compile in memory with no filesystem grants. When the kernel lacks Landlock
+or an enclosing container policy blocks its system calls, the additional
+filesystem restrictions are absent. Both launchers require seccomp filtering
+at startup and a stricter syscall allowlist before guest code runs.
 
 If your deployment requires namespace isolation, set `RUN_REQUIRE_BWRAP=1`
 before starting the application. This disables fallback for foreground

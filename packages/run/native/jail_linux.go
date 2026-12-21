@@ -53,11 +53,24 @@ func allThreadsSyscallOrCurrent(trap, a1, a2, a3 uintptr) syscall.Errno {
 	return errno
 }
 
-// applyLinuxLandlock opportunistically enforces Linux Landlock LSM filesystem
-// containment across all Go OS threads (zero privileges or namespaces needed).
-// On kernels < 5.13 or kernels with Landlock disabled (ENOSYS/EOPNOTSUPP), it
-// returns nil cleanly while stacked outer+inner seccomp(TSYNC) still enforces
-// syscall and W^X isolation.
+// A container policy can deny individual Landlock syscalls even when the
+// kernel supports them. Only tolerate availability errors for Landlock itself.
+func landlockSetupError(operation string, errno syscall.Errno) error {
+	switch errno {
+	case 0, syscall.ENOSYS, syscall.EOPNOTSUPP, syscall.EPERM, syscall.EACCES:
+		return nil
+	default:
+		return fmt.Errorf("%s: %w", operation, errno)
+	}
+}
+
+func restrictLinuxLandlock(rulesetFd uintptr) error {
+	errno := allThreadsSyscallOrCurrent(sysLandlockRestrictSelf, rulesetFd, 0, 0)
+	return landlockSetupError("landlock_restrict_self", errno)
+}
+
+// Landlock provides optional filesystem restrictions. The caller always
+// installs the mandatory outer seccomp filter before loading the runtime.
 func applyLinuxLandlock(mode, absCacheDir string) error {
 	abi, _, errno := syscall.Syscall(
 		sysLandlockCreateRuleset,
@@ -65,11 +78,8 @@ func applyLinuxLandlock(mode, absCacheDir string) error {
 		0,
 		landlockCreateRulesetVersion,
 	)
-	if errno == syscall.ENOSYS || errno == syscall.EOPNOTSUPP {
-		return nil
-	}
 	if errno != 0 {
-		return fmt.Errorf("landlock version query: %w", errno)
+		return landlockSetupError("landlock version query", errno)
 	}
 	if abi < 1 {
 		return nil
@@ -89,7 +99,7 @@ func applyLinuxLandlock(mode, absCacheDir string) error {
 		0,
 	)
 	if errno != 0 {
-		return fmt.Errorf("landlock_create_ruleset: %w", errno)
+		return landlockSetupError("landlock_create_ruleset", errno)
 	}
 	defer syscall.Close(int(rulesetFd))
 
@@ -112,6 +122,11 @@ func applyLinuxLandlock(mode, absCacheDir string) error {
 
 		dirFd, err := syscall.Open(absCacheDir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 		if err != nil {
+			// A cached invocation can compile in memory if the cache vanished.
+			// Keep the empty ruleset in that case. Precompile needs its staging dir.
+			if mode == "run" && (os.IsNotExist(err) || os.IsPermission(err) || err == syscall.ESTALE) {
+				return restrictLinuxLandlock(rulesetFd)
+			}
 			return fmt.Errorf("landlock open cache dir: %w", err)
 		}
 		// struct landlock_path_beneath_attr is __attribute__((packed)):
@@ -130,14 +145,11 @@ func applyLinuxLandlock(mode, absCacheDir string) error {
 		)
 		_ = syscall.Close(dirFd)
 		if addErr != 0 {
-			return fmt.Errorf("landlock_add_rule: %w", addErr)
+			return landlockSetupError("landlock_add_rule", addErr)
 		}
 	}
 
-	if errno := allThreadsSyscallOrCurrent(sysLandlockRestrictSelf, rulesetFd, 0, 0); errno != 0 {
-		return fmt.Errorf("landlock_restrict_self: %w", errno)
-	}
-	return nil
+	return restrictLinuxLandlock(rulesetFd)
 }
 
 // Only stdio is part of the launcher contract. Descriptors inherited through

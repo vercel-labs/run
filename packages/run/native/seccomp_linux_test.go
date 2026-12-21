@@ -50,6 +50,19 @@ func TestSeccompEnforcesAllowlistAndWX(t *testing.T) {
 	}
 }
 
+func TestLandlockSetupErrors(t *testing.T) {
+	for _, errno := range []syscall.Errno{0, syscall.ENOSYS, syscall.EOPNOTSUPP, syscall.EPERM, syscall.EACCES} {
+		if err := landlockSetupError("landlock", errno); err != nil {
+			t.Errorf("unexpected error for %v: %v", errno, err)
+		}
+	}
+	for _, errno := range []syscall.Errno{syscall.EINVAL, syscall.EBADF, syscall.ENOMEM} {
+		if err := landlockSetupError("landlock", errno); !errors.Is(err, errno) {
+			t.Errorf("expected %v, got %v", errno, err)
+		}
+	}
+}
+
 func TestLinuxSelfJailSubprocessHelper(t *testing.T) {
 	mode := os.Getenv("RUN_TEST_LINUX_JAIL_MODE")
 	if mode == "" {
@@ -90,7 +103,7 @@ func TestLinuxSelfJailSubprocessHelper(t *testing.T) {
 	if _, _, errno := syscall.Syscall6(syscall.SYS_CLONE, uintptr(syscall.SIGCHLD), 0, 0, 0, 0, 0); errno != syscall.EPERM {
 		t.Fatalf("expected EPERM on process-forking clone under outer seccomp, got %v", errno)
 	}
-	if mode == "run" && cacheDir != "" {
+	if mode == "run" && cacheDir != "" && os.Getenv("RUN_TEST_CACHE_REMOVED") == "" {
 		// Reading an existing file inside cacheDir must succeed before inner seccomp.
 		if data, err := os.ReadFile(cacheDir + "/marker"); err != nil || string(data) != "ok" {
 			t.Fatalf("expected read of cacheDir/marker to succeed, got %q (%v)", string(data), err)
@@ -127,6 +140,18 @@ func TestLinuxSelfJailEnforcement(t *testing.T) {
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("linux self-jail interpret helper failed: %v\n%s", err, out)
+		}
+	})
+
+	t.Run("removed-cache", func(t *testing.T) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestLinuxSelfJailSubprocessHelper$")
+		cmd.Env = append(os.Environ(),
+			"RUN_TEST_LINUX_JAIL_MODE=run",
+			"RUN_TEST_LINUX_JAIL_CACHE="+t.TempDir()+"/missing",
+			"RUN_TEST_CACHE_REMOVED=1",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("linux self-jail missing cache helper failed: %v\n%s", err, out)
 		}
 	})
 
