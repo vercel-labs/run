@@ -42,17 +42,17 @@ for isolation requirements.
 function warmup(options?: WarmupOptions): Promise<WarmupResult>;
 ```
 
-| Option | Type | Description |
-| --- | --- | --- |
-| `timeoutMs` | `number` | Maximum wait in milliseconds, including worker reclamation. Defaults to 5,000. Supply an integer from 1 to 2,147,483,647. |
-| `abortSignal` | `AbortSignal` | Cancels this caller's wait. |
+| Option        | Type          | Description                                                                                                               |
+| ------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `timeoutMs`   | `number`      | Maximum wait in milliseconds, including worker reclamation. Defaults to 5,000. Supply an integer from 1 to 2,147,483,647. |
+| `abortSignal` | `AbortSignal` | Cancels this caller's wait.                                                                                               |
 
 ## Return value
 
-| Result | Meaning |
-| --- | --- |
-| `{ status: 'ready', cache: 'hit' }` | An existing cache artifact was found. |
-| `{ status: 'ready', cache: 'compiled' }` | Precompilation finished and a cache artifact is present. |
+| Result                                                   | Meaning                                                                         |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `{ status: 'ready', cache: 'hit' }`                      | An existing cache artifact was found.                                           |
+| `{ status: 'ready', cache: 'compiled' }`                 | Precompilation finished and a cache artifact is present.                        |
 | `{ status: 'skipped', reason: 'insufficient-capacity' }` | No background capacity was available or foreground work reclaimed the compiler. |
 
 Workers check cache compatibility on load. Standby startup is best effort
