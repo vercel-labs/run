@@ -327,13 +327,13 @@ export function encodeFrame(value: unknown): Buffer {
 
 const DARWIN_NESTED_SEATBELT_EXIT = 71;
 const DARWIN_NESTED_SEATBELT_MARKER = 'sandbox_apply: Operation not permitted';
-const LINUX_BWRAP_UNAVAILABLE_MARKERS = [
-  'No permissions to creating new namespace',
-  'creating new namespace failed',
-  "Can't create user namespace",
-  'setting up uid map',
-  'bwrap: Failed to make',
-  "bwrap: Can't",
+// Bubblewrap changed the EPERM wording after 0.11. Only a namespace capability
+// failure warrants a process-wide fallback. Surface packaging, mount, and
+// transient resource errors (including namespace exhaustion) to the caller.
+const BWRAP_NAMESPACE_ERRORS = [
+  /^bwrap: No permissions to (?:creating new|create a new) namespace(?:,|$)/iu,
+  /^bwrap: Creating new namespace failed, likely because the kernel does not support user namespaces\./iu,
+  /^bwrap: (?:Creating new namespace failed|Can't create user namespace|setting up uid map): (?:Operation not permitted|Permission denied)$/iu,
 ];
 
 let darwinNestedSeatbelt = false;
@@ -1066,15 +1066,12 @@ function isLinuxBwrapUnavailableFailure(
   code: number | null | undefined,
   stderrText: string,
 ): boolean {
-  if (process.platform !== 'linux') {
+  if (process.platform !== 'linux' || code !== 1) {
     return false;
   }
-  if (code === 0) {
-    return false;
-  }
-  return LINUX_BWRAP_UNAVAILABLE_MARKERS.some(marker =>
-    stderrText.includes(marker),
-  );
+  return stderrText
+    .split('\n')
+    .some(line => BWRAP_NAMESPACE_ERRORS.some(pattern => pattern.test(line)));
 }
 
 function activateLinuxSelfJailFallback(executable: string): boolean {
