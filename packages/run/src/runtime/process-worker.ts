@@ -368,7 +368,11 @@ let automaticLinuxSandbox: LinuxSandbox | undefined;
 let warnedAboutLinuxFallback = false;
 
 function isLambdaEnvironment(): boolean {
-  return Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+  // Other AWS services (including ECS) also set AWS_EXECUTION_ENV.
+  return (
+    Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME) ||
+    /^AWS_Lambda(?:_|$)/u.test(process.env.AWS_EXECUTION_ENV ?? '')
+  );
 }
 
 function detectLinuxSandbox(): LinuxSandbox {

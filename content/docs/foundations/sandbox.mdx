@@ -93,8 +93,10 @@ By default, `run` launches `/usr/bin/bwrap` with separate user, mount, PID
 and network namespaces. The runner and compilation cache are mounted
 read-only for guest invocations.
 
-On AWS Lambda (detected via `AWS_LAMBDA_FUNCTION_NAME`) or when Bubblewrap
-is absent, `run` selects the built-in `--jail` launcher. A recognized
+On AWS Lambda or when Bubblewrap is absent, `run` selects the built-in
+`--jail` launcher. It detects Lambda by `AWS_LAMBDA_FUNCTION_NAME` or a
+Lambda runtime identifier such as `AWS_Lambda_nodejs22.x` in
+`AWS_EXECUTION_ENV`. A recognized
 namespace permission or support failure can also switch the process to
 this launcher. A foreground launch can retry once, before receiving its
 first worker message. Other startup failures propagate to the caller.
