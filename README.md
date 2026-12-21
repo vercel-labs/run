@@ -77,10 +77,14 @@ Seatbelt sandbox unless `RUN_REQUIRE_SANDBOX=1` is set. Windows uses a
 zero-capability AppContainer, a Job Object, process mitigation policies and
 post-AOT ACG enforcement.
 
-Call `await warmup()` during serverless initialization to prepare the AOT
-cache when capacity permits. Set `RUN_STANDBY_WORKERS=0` to disable pristine
+Optionally call `await warmup({ timeoutMs: 5000 })` during initialization.
+It reports whether the AOT cache is ready or compilation was skipped for
+lack of capacity. The default timeout is five seconds. Handle rejections at
+module scope if the application should still start after a warmup failure.
+
+Standby startup is best effort. Set `RUN_STANDBY_WORKERS=0` to disable
 one-shot standbys. The default limit is 4 on servers, 1 on Lambda above
-512 MB and 0 on smaller Lambda configurations, with a maximum of 8.
+512 MB and 0 on Lambda at or below 512 MB, with a maximum of 8.
 
 Keep the installed package alongside bundled server code, or copy the matching
 `dist/bin/run-<platform>-<arch>` executable (`.exe` on Windows) into `../bin`

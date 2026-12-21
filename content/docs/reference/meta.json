@@ -8,6 +8,7 @@
     "create-stored-continuation-codec",
     "is-run-interrupted-result",
     "set-max-workers",
+    "warmup",
     "errors",
     "types"
   ]

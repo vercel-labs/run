@@ -1,0 +1,74 @@
+---
+title: warmup
+description: Prepare the QuickJS compilation cache before the first invocation.
+---
+
+# `warmup()`
+
+Call `warmup()` during application initialization to prepare the native
+QuickJS compilation cache. It is optional. On a cold cache, [`run()`](/docs/reference/run)
+can execute with the interpreter and start compilation in the background.
+
+## Example
+
+In an AWS Lambda ES module, use top-level await to move compilation into
+initialization. This example lets the handler start if warmup times out
+and propagates other errors.
+
+```ts
+import { run, RunTimeoutError, warmup } from 'run';
+
+try {
+  const result = await warmup({ timeoutMs: 3000 });
+  if (result.status === 'skipped') {
+    console.info('Warmup skipped', result.reason);
+  }
+} catch (error) {
+  if (!(error instanceof RunTimeoutError)) throw error;
+}
+
+export const handler = async () => run({ source: 'return 6 * 7;' });
+```
+
+Include the matching Linux executable with the deployment and preserve its
+execute permission. Lambda can reuse the cache under `/tmp/run-aot-<uid>` in
+the same execution environment. A new environment can start with an empty cache.
+See [Linux launcher policy](/docs/foundations/sandbox#linux-launcher-policy)
+for isolation requirements.
+
+## API signature
+
+```ts
+function warmup(options?: WarmupOptions): Promise<WarmupResult>;
+```
+
+| Option | Type | Description |
+| --- | --- | --- |
+| `timeoutMs` | `number` | Maximum wait in milliseconds, including worker reclamation. Defaults to 5,000. Supply an integer from 1 to 2,147,483,647. |
+| `abortSignal` | `AbortSignal` | Cancels this caller's wait. |
+
+## Return value
+
+| Result | Meaning |
+| --- | --- |
+| `{ status: 'ready', cache: 'hit' }` | An existing cache artifact was found. |
+| `{ status: 'ready', cache: 'compiled' }` | Precompilation finished and a cache artifact is present. |
+| `{ status: 'skipped', reason: 'insufficient-capacity' }` | No background capacity was available or foreground work reclaimed the compiler. |
+
+Workers check cache compatibility on load. Standby startup is best effort
+and may still be in progress when the promise resolves. Setting
+`RUN_STANDBY_WORKERS=0` disables standbys while allowing compilation.
+With [`setMaxWorkers(1)`](/docs/reference/set-max-workers), a cold cache
+normally yields a skipped result because the runtime reserves foreground capacity.
+
+Concurrent callers share compilation. Each caller has its own deadline and
+abort signal. When the last caller stops waiting, the runtime stops a compiler
+started solely for warmup. Background work requested by `run()` may continue.
+
+## Errors
+
+The promise rejects with `RunTimeoutError` on timeout and `RunAbortedError`
+on cancellation. A staging, precompilation or publication failure rejects
+with [`RunError`](/docs/reference/errors) and code `RUN_WARMUP`. An invalid
+timeout rejects with `TypeError`. An uncaught rejection at module scope can
+prevent the application from starting.

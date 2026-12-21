@@ -32,6 +32,29 @@ from host functions retain their codes, and actual timeouts remain `RUN_TIMEOUT`
 or `RUN_CPU_TIMEOUT`.
 Generic `RUN_ERROR` remains a fallback and does not identify a source failure.
 
+## Worker startup and warmup
+
+`RUN_WORKER_LAUNCH` identifies a worker launch failure before the first
+message. `RUN_WARMUP` identifies a failure to prepare the compilation cache.
+Inspect `error.details.phase` for the failing stage and
+`error.details.sandboxMode` for the selected launcher when applicable.
+
+For successful starts, subscribe to Node's diagnostics channel in the host.
+
+```ts
+import { channel } from 'node:diagnostics_channel';
+
+channel('run:worker:started').subscribe(event => {
+  console.info(event);
+});
+```
+
+Each event includes the invocation ID (`invocationId`), the worker's
+`sandboxMode`, the `launchMode` (`interpret`, `cache` or `standby`), and
+`retriedLauncher`, which records whether this invocation retried startup.
+The launch mode describes how the worker started. A worker can still
+recompile in memory if the on-disk cache is incompatible.
+
 ## Import
 
 ```ts
