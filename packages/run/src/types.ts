@@ -61,6 +61,11 @@ export interface RunModuleLoader {
 /** @internal */
 export type HostFunctionManifest = ReadonlyMap<string, ReadonlySet<string>>;
 
+/** Outcome of preparing the native compilation cache. */
+export type WarmupResult =
+  | { status: 'ready'; cache: 'hit' | 'compiled' }
+  | { status: 'skipped'; reason: 'insufficient-capacity' };
+
 /** Resource limits applied to one sandbox invocation. */
 export interface RunLimits {
   /**

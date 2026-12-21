@@ -13,6 +13,7 @@ import {
   RunBridgeLimitError,
   RunProtocolError,
 } from '../errors.js';
+import type { WarmupResult } from '../types.js';
 import { createPromiseWithResolvers } from '../utils/promise-with-resolvers.js';
 import { parseJson } from '../utils/parse-json.js';
 import { wrapUserCode } from './guest-sources.js';
@@ -691,10 +692,10 @@ function spawnRunner(
 }
 
 const readyCacheDirs = new Map<string, string>();
-const precompilingExecutables = new Set<string>();
+type PrecompileResult = WarmupResult | { status: 'failed'; detail: string };
 const precompilePromises = new Map<
   string,
-  { proc: ChildProcess; promise: Promise<string | null> }
+  { proc: ChildProcess; promise: Promise<PrecompileResult> }
 >();
 const binaryHashes = new Map<string, string>();
 const activeTempDirs = new Set<string>();
@@ -1306,7 +1307,7 @@ function createStagingCacheDirs(executable: string):
 function startBackgroundPrecompile(
   executable: string,
   keepRef = false,
-): Promise<string | null> {
+): Promise<PrecompileResult> {
   const existing = precompilePromises.get(executable);
   if (existing) {
     if (keepRef) {
@@ -1316,22 +1317,24 @@ function startBackgroundPrecompile(
     return existing.promise;
   }
   if (readyCacheDirs.has(executable)) {
-    return Promise.resolve(null);
-  }
-  if (precompilingExecutables.has(executable)) {
-    return Promise.resolve('AOT cache precompilation already in progress');
+    return Promise.resolve({ status: 'ready', cache: 'hit' });
   }
   if (backgroundWorkerCount() >= getStandbyWorkerBudget()) {
-    return Promise.resolve('Worker concurrency budget exhausted during warmup');
+    return Promise.resolve({
+      status: 'skipped',
+      reason: 'insufficient-capacity',
+    });
   }
   const staged = createStagingCacheDirs(executable);
   if (!staged) {
-    return Promise.resolve('Failed to create AOT cache staging directory');
+    return Promise.resolve({
+      status: 'failed',
+      detail: 'Failed to create AOT cache staging directory',
+    });
   }
   const { base, ephemeral, stagingDir, targetDir } = staged;
 
   activeTempDirs.add(stagingDir);
-  precompilingExecutables.add(executable);
   ensureExitCleanup();
 
   const launchedWithBwrap =
@@ -1348,17 +1351,18 @@ function startBackgroundPrecompile(
       true,
     );
   } catch (error) {
-    precompilingExecutables.delete(executable);
     cleanupDir(stagingDir);
-    return Promise.resolve(
-      sanitizeDiagnostic(
-        error instanceof Error ? error.message : String(error),
-      ) || 'Failed to spawn AOT precompiler',
-    );
+    return Promise.resolve({
+      status: 'failed',
+      detail:
+        sanitizeDiagnostic(
+          error instanceof Error ? error.message : String(error),
+        ) || 'Failed to spawn AOT precompiler',
+    });
   }
   precompileProcs.add(proc);
 
-  const { promise, resolve } = createPromiseWithResolvers<string | null>();
+  const { promise, resolve } = createPromiseWithResolvers<PrecompileResult>();
   precompilePromises.set(executable, { proc, promise });
 
   const precompileStderr: Buffer[] = [];
@@ -1389,7 +1393,6 @@ function startBackgroundPrecompile(
     }
     done = true;
     const cancelled = !precompileProcs.delete(proc);
-    precompilingExecutables.delete(executable);
     precompilePromises.delete(executable);
     if (cancelled || !ok) {
       cleanupDir(stagingDir);
@@ -1401,10 +1404,14 @@ function startBackgroundPrecompile(
         Buffer.concat(precompileStderr).toString('utf8'),
       );
       resolve(
-        stderrDetail ||
-          (cancelled
-            ? 'AOT precompilation was cancelled'
-            : `AOT precompiler exited with code ${code ?? 'unknown'}`),
+        cancelled
+          ? { status: 'skipped', reason: 'insufficient-capacity' }
+          : {
+              status: 'failed',
+              detail:
+                stderrDetail ||
+                `AOT precompiler exited with code ${code ?? 'unknown'}`,
+            },
       );
       return;
     }
@@ -1442,7 +1449,7 @@ function startBackgroundPrecompile(
       readyCacheDirs.set(executable, publishedDir);
       replenishStandby(executable, publishedDir);
     }
-    resolve(null);
+    resolve({ status: 'ready', cache: 'compiled' });
   };
 
   proc.on('error', () => {
@@ -1480,30 +1487,32 @@ function startBackgroundPrecompile(
  * Precompiles the native QuickJS AOT cache and primes standby worker(s) ahead
  * of the first invocation. Ideal for AWS Lambda / serverless init phases.
  */
-export async function warmup(): Promise<void> {
+export async function warmup(): Promise<WarmupResult> {
   const executable = runnerPath();
   const ready = resolveReadyCacheDir(executable);
   if (ready) {
     replenishStandby(executable, ready);
-    return;
+    return { status: 'ready', cache: 'hit' };
   }
   const budget = getStandbyWorkerBudget();
   if (
+    budget > 0 &&
     !precompilePromises.has(executable) &&
     backgroundWorkerCount() >= budget
   ) {
-    const draining = reclaimBackgroundWorkers(Math.max(0, budget - 1));
+    const draining = reclaimBackgroundWorkers(budget - 1);
     if (draining) {
       await draining;
     }
   }
-  const failure = await startBackgroundPrecompile(executable, true);
-  if (failure !== null) {
-    throw createLaunchError(failure);
+  const result = await startBackgroundPrecompile(executable, true);
+  if (result.status === 'failed') {
+    throw createLaunchError(result.detail);
   }
-  if (!readyCacheDirs.has(executable)) {
+  if (result.status === 'ready' && !readyCacheDirs.has(executable)) {
     throw createLaunchError('AOT cache precompilation did not produce a cache');
   }
+  return result;
 }
 
 function isClaimableStandby(entry: StandbyEntry): boolean {
