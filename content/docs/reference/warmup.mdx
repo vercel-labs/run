@@ -58,6 +58,9 @@ function warmup(options?: WarmupOptions): Promise<WarmupResult>;
 Workers check cache compatibility on load. Standby startup is best effort
 and may still be in progress when the promise resolves. Setting
 `RUN_STANDBY_WORKERS=0` disables standbys while allowing compilation.
+Use a nonnegative decimal integer for this setting. An absent or invalid
+value uses the default limit of 4 on servers, 0 on Lambda at or below
+512 MB, or 1 on larger Lambda configurations.
 With [`setMaxWorkers(1)`](/docs/reference/set-max-workers), a cold cache
 normally yields a skipped result because the runtime reserves foreground capacity.
 

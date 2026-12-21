@@ -1013,22 +1013,15 @@ function ensureExitCleanup(): void {
 }
 
 function getStandbyPoolLimit(): number {
-  const raw = process.env.RUN_STANDBY_WORKERS;
-  if (raw === undefined) {
-    if (isLambdaEnvironment()) {
-      const memMb = Number(process.env.AWS_LAMBDA_FUNCTION_MEMORY_SIZE);
-      if (Number.isFinite(memMb) && memMb > 0 && memMb <= 512) {
-        return 0;
-      }
-      return 1;
-    }
-    return STANDBY_POOL_SIZE;
+  const raw = process.env.RUN_STANDBY_WORKERS?.trim();
+  if (raw && /^\d+$/u.test(raw) && Number.isSafeInteger(Number(raw))) {
+    return Math.min(MAX_STANDBY_POOL_SIZE, Number(raw));
   }
-  const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed < 0) {
-    return STANDBY_POOL_SIZE;
+  if (isLambdaEnvironment()) {
+    const memMb = Number(process.env.AWS_LAMBDA_FUNCTION_MEMORY_SIZE);
+    return memMb > 0 && memMb <= 512 ? 0 : 1;
   }
-  return Math.min(MAX_STANDBY_POOL_SIZE, parsed);
+  return STANDBY_POOL_SIZE;
 }
 
 function unrefStream(stream: Readable | Writable | null | undefined): void {

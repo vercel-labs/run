@@ -162,6 +162,26 @@ it.each([
   },
 );
 
+it.each([
+  ['512', 'invalid', 0],
+  ['256', '-1', 0],
+  ['512', '0x4', 0],
+  ['513', '1.5', 1],
+  ['1024', ' ', 1],
+  ['1024', '0', 0],
+  ['512', '2', 2],
+] as const)(
+  'applies Lambda standby limits at %s MB with override "%s"',
+  async (memory, override, expected) => {
+    vi.stubEnv('AWS_LAMBDA_FUNCTION_NAME', 'test');
+    vi.stubEnv('AWS_LAMBDA_FUNCTION_MEMORY_SIZE', memory);
+    vi.stubEnv('RUN_STANDBY_WORKERS', override);
+    await start();
+    children[1]?.emit('close', 0);
+    expect(getStandbyWorkerCount()).toBe(expected);
+  },
+);
+
 it('transfers a standby without spawning and trims on a cap decrease', async () => {
   setMaxWorkers(3);
   await start();
