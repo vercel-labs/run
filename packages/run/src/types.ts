@@ -63,7 +63,9 @@ export type HostFunctionManifest = ReadonlyMap<string, ReadonlySet<string>>;
 
 /** Outcome of preparing the native compilation cache. */
 export type WarmupResult =
+  /** The cache contains an artifact. Workers check compatibility on load. */
   | { status: 'ready'; cache: 'hit' | 'compiled' }
+  /** Foreground work takes priority. A cold invocation can still interpret. */
   | { status: 'skipped'; reason: 'insufficient-capacity' };
 
 /** Resource limits applied to one sandbox invocation. */

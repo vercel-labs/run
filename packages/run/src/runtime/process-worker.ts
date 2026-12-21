@@ -805,8 +805,8 @@ function isPrivateOwnedFile(filePath: string): boolean {
   }
 }
 
-function isTrustedCacheDir(baseDir: string, dir: string): boolean {
-  if (!isPrivateOwnedDirectory(baseDir) || !isPrivateOwnedDirectory(dir)) {
+function hasCacheArtifact(dir: string): boolean {
+  if (!isPrivateOwnedDirectory(dir)) {
     return false;
   }
   try {
@@ -828,6 +828,10 @@ function isTrustedCacheDir(baseDir: string, dir: string): boolean {
   } catch {
     return false;
   }
+}
+
+function isTrustedCacheDir(baseDir: string, dir: string): boolean {
+  return isPrivateOwnedDirectory(baseDir) && hasCacheArtifact(dir);
 }
 
 function cleanupDir(dir: string): void {
@@ -1320,19 +1324,19 @@ function startBackgroundPrecompile(
     return existing.promise;
   }
   if (readyCacheDirs.has(executable)) {
-    return Promise.resolve({ status: 'ready', cache: 'hit' });
+    return Promise.resolve({ cache: 'hit', status: 'ready' });
   }
   if (backgroundWorkerCount() >= getStandbyWorkerBudget()) {
     return Promise.resolve({
-      status: 'skipped',
       reason: 'insufficient-capacity',
+      status: 'skipped',
     });
   }
   const staged = createStagingCacheDirs(executable);
   if (!staged) {
     return Promise.resolve({
-      status: 'failed',
       detail: 'Failed to create AOT cache staging directory',
+      status: 'failed',
     });
   }
   const { base, ephemeral, stagingDir, targetDir } = staged;
@@ -1356,11 +1360,11 @@ function startBackgroundPrecompile(
   } catch (error) {
     cleanupDir(stagingDir);
     return Promise.resolve({
-      status: 'failed',
       detail:
         sanitizeDiagnostic(
           error instanceof Error ? error.message : String(error),
         ) || 'Failed to spawn AOT precompiler',
+      status: 'failed',
     });
   }
   precompileProcs.add(proc);
@@ -1408,12 +1412,12 @@ function startBackgroundPrecompile(
       );
       resolve(
         cancelled
-          ? { status: 'skipped', reason: 'insufficient-capacity' }
+          ? { reason: 'insufficient-capacity', status: 'skipped' }
           : {
-              status: 'failed',
               detail:
                 stderrDetail ||
                 `AOT precompiler exited with code ${code ?? 'unknown'}`,
+              status: 'failed',
             },
       );
       return;
@@ -1452,7 +1456,7 @@ function startBackgroundPrecompile(
       readyCacheDirs.set(executable, publishedDir);
       replenishStandby(executable, publishedDir);
     }
-    resolve({ status: 'ready', cache: 'compiled' });
+    resolve({ cache: 'compiled', status: 'ready' });
   };
 
   proc.on('error', () => {
@@ -1486,16 +1490,17 @@ function startBackgroundPrecompile(
   return promise;
 }
 
-/**
- * Precompiles the native QuickJS AOT cache and primes standby worker(s) ahead
- * of the first invocation. Ideal for AWS Lambda / serverless init phases.
- */
+/** Check disk contents on explicit warmup, keeping ordinary cache hits cheap. */
 export async function warmup(): Promise<WarmupResult> {
   const executable = runnerPath();
+  const cached = readyCacheDirs.get(executable);
+  if (cached && !hasCacheArtifact(cached)) {
+    invalidateCache(executable);
+  }
   const ready = resolveReadyCacheDir(executable);
   if (ready) {
     replenishStandby(executable, ready);
-    return { status: 'ready', cache: 'hit' };
+    return { cache: 'hit', status: 'ready' };
   }
   const budget = getStandbyWorkerBudget();
   if (
@@ -1512,7 +1517,12 @@ export async function warmup(): Promise<WarmupResult> {
   if (result.status === 'failed') {
     throw createLaunchError(result.detail);
   }
-  if (result.status === 'ready' && !readyCacheDirs.has(executable)) {
+  const published = readyCacheDirs.get(executable);
+  if (
+    result.status === 'ready' &&
+    (!published || !hasCacheArtifact(published))
+  ) {
+    invalidateCache(executable);
     throw createLaunchError('AOT cache precompilation did not produce a cache');
   }
   return result;

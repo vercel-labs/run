@@ -368,7 +368,8 @@ export const run = async <OUTPUT = unknown>(
 };
 
 /**
- * Precompiles the native QuickJS AOT cache and primes standby worker(s) ahead
- * of the first invocation. Ideal for AWS Lambda / serverless init phases.
+ * Prepares the native QuickJS compilation cache when capacity permits.
+ * A ready result describes the cache. Standby startup is best effort and
+ * can still be in progress when this promise settles.
  */
 export const warmup = (): Promise<WarmupResult> => warmupRuntime();
