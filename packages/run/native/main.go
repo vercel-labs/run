@@ -515,6 +515,12 @@ func main() {
 		switch args[0] {
 		case "--interpret":
 			cfg.interpret = true
+		case "--wasm":
+			debug.SetGCPercent(400)
+			if err := serveWasm(os.Stdin, os.Stdout, cfg); err != nil {
+				os.Exit(1)
+			}
+			os.Exit(0)
 		case "--source-digest":
 			fmt.Println(sourceDigest)
 			return

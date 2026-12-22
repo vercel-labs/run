@@ -204,6 +204,10 @@ export const markWorkerMemoryStarted = (
   reservation.state = 'started';
 };
 
+/** Returns the number of currently active worker memory reservations. @internal */
+export const getActiveWorkerReservations = (): number =>
+  activeReservations.size;
+
 /**
  * Releases a reservation returned by `reserveWorkerMemory`.
  *

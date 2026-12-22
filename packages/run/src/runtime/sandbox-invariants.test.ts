@@ -1094,4 +1094,37 @@ describe('macOS Seatbelt and Windows --jail launch invariants', () => {
       command: exe,
     });
   });
+
+  it('launches --wasm mode with zero cache mounts on Linux, macOS, and Windows', () => {
+    const linux = launchCommand('linux', '/opt/run/run-linux-x64', {
+      cacheDir: '/tmp/should-be-ignored',
+      mode: 'wasm',
+      seccompFd: 3,
+    });
+    expect(linux.command).toBe('/usr/bin/bwrap');
+    expect(linux.args).not.toContain('/cache');
+    expect(linux.args.slice(-2)).toEqual(['/runner', '--wasm']);
+
+    const darwin = launchCommand('darwin', '/opt/run/run-darwin-arm64', {
+      arch: 'arm64',
+      cacheDir: '/tmp/should-be-ignored',
+      mode: 'wasm',
+    });
+    expect(darwin.command).toBe('/usr/bin/sandbox-exec');
+    const profileIdx = darwin.args.indexOf('-p');
+    const profile = darwin.args[profileIdx + 1] as string;
+    expect(profile).not.toContain('CACHE');
+    expect(profile).not.toContain('file-write*');
+    expect(darwin.args.slice(-1)).toEqual(['--wasm']);
+
+    expect(
+      launchCommand('win32', String.raw`C:\run\run-win32-x64.exe`, {
+        cacheDir: String.raw`C:\ignored`,
+        mode: 'wasm',
+      }),
+    ).toEqual({
+      args: ['--jail', '--wasm'],
+      command: String.raw`C:\run\run-win32-x64.exe`,
+    });
+  });
 });

@@ -14,6 +14,7 @@ import {
   RunProtocolError,
 } from '../errors.js';
 import { createPromiseWithResolvers } from '../utils/promise-with-resolvers.js';
+import { hasExactKeys, isPlainRecord } from '../utils/object-validation.js';
 import { parseJson } from '../utils/parse-json.js';
 import { wrapUserCode } from './guest-sources.js';
 import { getStandbyWorkerBudget, onWorkerLimitChange } from './max-workers.js';
@@ -46,7 +47,7 @@ export interface LaunchCommandOptions {
   arch?: string;
   cacheDir?: string;
   darwinNestedSeatbelt?: boolean;
-  mode?: 'interpret' | 'precompile' | 'run';
+  mode?: 'interpret' | 'precompile' | 'run' | 'wasm';
   seccompFd?: number;
 }
 
@@ -368,12 +369,12 @@ function collectPathAncestors(paths: readonly string[]): string[] {
 function buildDarwinSeatbeltLaunch(
   executable: string,
   arch: string,
-  mode: 'interpret' | 'precompile' | 'run',
+  mode: 'interpret' | 'precompile' | 'run' | 'wasm',
   cacheDir?: string,
 ) {
   const realExe = canonicalizeDarwinPath(executable);
   const realCache =
-    cacheDir && mode !== 'interpret'
+    cacheDir && mode !== 'interpret' && mode !== 'wasm'
       ? canonicalizeDarwinPath(cacheDir)
       : undefined;
 
@@ -473,6 +474,8 @@ function buildDarwinSeatbeltLaunch(
   const runnerArgs: string[] = [];
   if (mode === 'interpret') {
     runnerArgs.push('--interpret');
+  } else if (mode === 'wasm') {
+    runnerArgs.push('--wasm');
   } else if (realCache) {
     runnerArgs.push(
       mode === 'precompile' ? '--precompile' : '--cache',
@@ -487,11 +490,14 @@ function buildDarwinSeatbeltLaunch(
 }
 
 function buildModeArgs(
-  mode: 'interpret' | 'precompile' | 'run',
+  mode: 'interpret' | 'precompile' | 'run' | 'wasm',
   cacheDir?: string,
 ): string[] {
   if (mode === 'interpret') {
     return ['--interpret'];
+  }
+  if (mode === 'wasm') {
+    return ['--wasm'];
   }
   if (cacheDir) {
     return [mode === 'precompile' ? '--precompile' : '--cache', cacheDir];
@@ -501,7 +507,7 @@ function buildModeArgs(
 
 function buildLinuxBwrapLaunch(
   executable: string,
-  mode: 'interpret' | 'precompile' | 'run',
+  mode: 'interpret' | 'precompile' | 'run' | 'wasm',
   cacheDir?: string,
   seccompFd?: number,
 ) {
@@ -1840,4 +1846,510 @@ export function createRuntimeWorker(): RuntimeWorker {
       }
     },
   });
+}
+
+/** @internal */
+export interface WasmWireValue {
+  type: 'i32' | 'i64' | 'f32' | 'f64' | 'number';
+  bits: string;
+}
+
+/** @internal */
+export interface WasmWorkerRequest {
+  type: 'wasm-run';
+  invocationId: string;
+  sentinel: string;
+  frameSeq: 1;
+  wasmBase64: string;
+  exportName?: string;
+  functionArgs?: WasmWireValue[];
+  args?: string[];
+  env?: Record<string, string>;
+  stdinBase64?: string;
+  files?: { path: string; contentBase64: string }[];
+  determinism?: {
+    dateNowMs?: number;
+    randomSeed?: string;
+  };
+  options: {
+    timeoutMs: number;
+    memoryLimitBytes: number;
+    maxModuleBytes: number;
+    maxStdoutBytes: number;
+    maxStderrBytes: number;
+    maxStdinBytes: number;
+    maxFileBytes: number;
+  };
+}
+
+/** @internal */
+export interface WasmWorkerSuccessFrame {
+  type: 'wasm-result';
+  invocationId: string;
+  sentinel: string;
+  frameSeq: number;
+  success: true;
+  exitCode: number;
+  stdoutBase64: string;
+  stderrBase64: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  values: { type: 'i32' | 'i64' | 'f32' | 'f64'; bits: string }[];
+}
+
+/** @internal */
+export interface WasmWorkerErrorFrame {
+  type: 'wasm-result';
+  invocationId: string;
+  sentinel: string;
+  frameSeq: number;
+  success: false;
+  error: {
+    code?: string;
+    name: string;
+    message: string;
+    stack?: string;
+    details?: unknown;
+  };
+}
+
+/** @internal */
+export type WasmWorkerResultFrame =
+  | WasmWorkerSuccessFrame
+  | WasmWorkerErrorFrame;
+
+const isValidWasmWireResultValue = (
+  value: unknown,
+): value is { type: 'i32' | 'i64' | 'f32' | 'f64'; bits: string } => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const entry = value as Record<string, unknown>;
+  const keys = Object.keys(entry);
+  if (keys.length !== 2) {
+    return false;
+  }
+  return (
+    (entry.type === 'i32' ||
+      entry.type === 'i64' ||
+      entry.type === 'f32' ||
+      entry.type === 'f64') &&
+    typeof entry.bits === 'string' &&
+    /^[0-9a-f]{16}$/u.test(entry.bits)
+  );
+};
+
+const BASE64_PATTERN =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u;
+
+const decodeValidatedBase64 = (encoded: string, maxBytes: number): Buffer => {
+  if (!BASE64_PATTERN.test(encoded)) {
+    throw invalidFrame();
+  }
+  const decoded = Buffer.from(encoded, 'base64');
+  if (decoded.byteLength > maxBytes) {
+    throw invalidFrame();
+  }
+  return decoded;
+};
+
+function parseWasmResultFrame(
+  raw: Record<string, unknown>,
+  limits: { maxStdoutBytes: number; maxStderrBytes: number },
+): WasmWorkerResultFrame {
+  if (raw.success === true) {
+    if (
+      !hasExactKeys(raw, [
+        'type',
+        'invocationId',
+        'sentinel',
+        'frameSeq',
+        'success',
+        'exitCode',
+        'stdoutBase64',
+        'stderrBase64',
+        'stdoutTruncated',
+        'stderrTruncated',
+        'values',
+      ]) ||
+      typeof raw.exitCode !== 'number' ||
+      !Number.isInteger(raw.exitCode) ||
+      typeof raw.stdoutBase64 !== 'string' ||
+      typeof raw.stderrBase64 !== 'string' ||
+      typeof raw.stdoutTruncated !== 'boolean' ||
+      typeof raw.stderrTruncated !== 'boolean' ||
+      !Array.isArray(raw.values) ||
+      !raw.values.every(isValidWasmWireResultValue)
+    ) {
+      throw invalidFrame();
+    }
+    decodeValidatedBase64(raw.stdoutBase64, limits.maxStdoutBytes);
+    decodeValidatedBase64(raw.stderrBase64, limits.maxStderrBytes);
+    return raw as unknown as WasmWorkerSuccessFrame;
+  }
+  if (
+    raw.success === false &&
+    hasExactKeys(raw, [
+      'type',
+      'invocationId',
+      'sentinel',
+      'frameSeq',
+      'success',
+      'error',
+    ]) &&
+    isPlainRecord(raw.error)
+  ) {
+    const errObj = raw.error;
+    if (
+      typeof errObj.name !== 'string' ||
+      typeof errObj.message !== 'string' ||
+      (errObj.code !== undefined && typeof errObj.code !== 'string') ||
+      (errObj.stack !== undefined && typeof errObj.stack !== 'string')
+    ) {
+      throw invalidFrame();
+    }
+    return raw as unknown as WasmWorkerErrorFrame;
+  }
+  throw invalidFrame();
+}
+
+/**
+ * Executes a single untrusted WebAssembly module inside a fresh, one-shot,
+ * OS-jailed native worker (`--wasm`). Awaits worker process exit before
+ * resolving or rejecting so admission reservations are never released while
+ * the OS child is still alive.
+ *
+ * @internal
+ */
+export async function executeWasmInProcess(
+  request: WasmWorkerRequest,
+  options: {
+    abortSignal?: AbortSignal;
+    onStarted?: () => void;
+    timeoutMs: number;
+  },
+): Promise<WasmWorkerResultFrame> {
+  const executable = runnerPath();
+  const runFrame = encodeFrame(request);
+  const { abortSignal, onStarted, timeoutMs } = options;
+
+  const runOnce = (retried: boolean): Promise<WasmWorkerResultFrame> => {
+    const { promise, reject, resolve } =
+      createPromiseWithResolvers<WasmWorkerResultFrame>();
+    let proc: ChildProcess;
+    try {
+      proc = spawnRunner(executable, { mode: 'wasm' });
+    } catch (error) {
+      reject(
+        createLaunchError(
+          sanitizeDiagnostic(
+            error instanceof Error ? error.message : String(error),
+          ) || undefined,
+        ),
+      );
+      return promise;
+    }
+
+    if (claimedChildren.has(proc)) {
+      killChildProcess(proc);
+      reject(invalidFrame());
+      return promise;
+    }
+    claimedChildren.add(proc);
+
+    let settled = false;
+    let started = false;
+    let expectedSeq = 1;
+    let resultFrame: WasmWorkerResultFrame | undefined;
+    let stderrBytes = 0;
+    const stderrChunks: Buffer[] = [];
+    const { promise: closedPromise, resolve: resolveClosed } =
+      createPromiseWithResolvers<number>();
+    const reader = new FrameReader({
+      maxConsoleOutputBytes: request.options.maxStderrBytes,
+      maxHostFunctionInputBytes: request.options.maxStdoutBytes,
+      maxResultBytes:
+        request.options.maxStdoutBytes + request.options.maxStderrBytes,
+    });
+
+    const terminateChild = () => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.stdin?.destroy();
+        if (!killChildProcess(proc)) {
+          proc.stdout?.destroy();
+          proc.stderr?.destroy();
+        }
+      }
+    };
+
+    async function awaitChildExit(): Promise<number> {
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        resolveClosed(proc.exitCode ?? -1);
+      }
+      const fallback = createPromiseWithResolvers<number>();
+      const timer = setTimeout(() => {
+        killChildProcess(proc);
+        proc.stdin?.destroy();
+        proc.stdout?.destroy();
+        proc.stderr?.destroy();
+        fallback.resolve(-1);
+      }, TERMINATE_FALLBACK_MS);
+      timer.unref();
+      try {
+        return await Promise.race([closedPromise, fallback.promise]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const makeAbortedFrame = (): WasmWorkerErrorFrame => ({
+      error: {
+        code: 'RUN_ABORTED',
+        message: 'WebAssembly execution was aborted.',
+        name: 'RunAbortedError',
+      },
+      frameSeq: 2,
+      invocationId: request.invocationId,
+      sentinel: request.sentinel,
+      success: false,
+      type: 'wasm-result',
+    });
+
+    let hostTimer: ReturnType<typeof setTimeout> | undefined;
+    let removeAbortListener: (() => void) | undefined;
+
+    function cleanup(): void {
+      if (hostTimer !== undefined) {
+        clearTimeout(hostTimer);
+        hostTimer = undefined;
+      }
+      removeAbortListener?.();
+      removeAbortListener = undefined;
+      terminateChild();
+    }
+
+    function finishOk(value: WasmWorkerResultFrame): void {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      const finalValue =
+        abortSignal?.aborted && value.success ? makeAbortedFrame() : value;
+      cleanup();
+      const settleAfterExit = async (): Promise<WasmWorkerResultFrame> => {
+        await awaitChildExit();
+        return finalValue;
+      };
+      resolve(settleAfterExit());
+    }
+
+    function finishErr(error: Error): void {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      const rejectAfterExit = async (): Promise<WasmWorkerResultFrame> => {
+        await awaitChildExit();
+        throw error;
+      };
+      resolve(rejectAfterExit());
+    }
+
+    function onAbort(): void {
+      if (settled) {
+        return;
+      }
+      try {
+        if (proc.stdin && !proc.stdin.destroyed) {
+          proc.stdin.write(
+            encodeFrame({
+              frameSeq: 2,
+              invocationId: request.invocationId,
+              sentinel: request.sentinel,
+              type: 'cancel',
+            }),
+          );
+        }
+      } catch {
+        // Child may already be closing.
+      }
+      terminateChild();
+      finishOk(makeAbortedFrame());
+    }
+
+    function armHostTimer(delayMs: number): void {
+      if (hostTimer !== undefined) {
+        clearTimeout(hostTimer);
+      }
+      hostTimer = setTimeout(
+        () => {
+          finishOk({
+            error: {
+              code: 'RUN_TIMEOUT',
+              details: { timeoutMs },
+              message: `WebAssembly execution timed out after ${timeoutMs}ms.`,
+              name: 'RunTimeoutError',
+            },
+            frameSeq: 2,
+            invocationId: request.invocationId,
+            sentinel: request.sentinel,
+            success: false,
+            type: 'wasm-result',
+          });
+        },
+        Math.min(2_147_483_647, delayMs),
+      );
+      hostTimer.unref();
+    }
+
+    const handleFrame = (raw: unknown, isLast: boolean): boolean => {
+      if (!isPlainRecord(raw)) {
+        throw invalidFrame();
+      }
+      if (
+        raw.invocationId !== request.invocationId ||
+        raw.sentinel !== request.sentinel ||
+        raw.frameSeq !== expectedSeq
+      ) {
+        throw invalidFrame();
+      }
+      expectedSeq += 1;
+      if (raw.type === 'started') {
+        if (started || resultFrame !== undefined) {
+          throw invalidFrame();
+        }
+        started = true;
+        // Re-arm host backstop once the worker has finished spawning and
+        // reading the run frame so OS launch latency never steals guest time.
+        armHostTimer(timeoutMs + 1000);
+        onStarted?.();
+        return false;
+      }
+      if (raw.type === 'wasm-result') {
+        if (resultFrame !== undefined) {
+          throw invalidFrame();
+        }
+        const parsed = parseWasmResultFrame(raw, request.options);
+        if (parsed.success && !started) {
+          throw invalidFrame();
+        }
+        resultFrame = parsed;
+        return false;
+      }
+      if (raw.type === 'ready') {
+        if (resultFrame === undefined || !isLast) {
+          throw invalidFrame();
+        }
+        finishOk(resultFrame);
+        return true;
+      }
+      throw invalidFrame();
+    };
+
+    if (abortSignal) {
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+      removeAbortListener = () => {
+        abortSignal.removeEventListener('abort', onAbort);
+      };
+    }
+    if (abortSignal?.aborted) {
+      finishOk(makeAbortedFrame());
+      return promise;
+    }
+
+    // Generous launch/transfer watchdog until 'started' arrives; tightened to
+    // timeoutMs + 1000ms once the worker begins executing the Wasm module.
+    armHostTimer(Math.max(10_000, timeoutMs + 5000));
+
+    proc.on('error', error => {
+      resolveClosed(-1);
+      finishErr(createLaunchError(sanitizeDiagnostic(error.message)));
+    });
+
+    proc.stderr?.on('error', () => {
+      // Stderr is diagnostic-only.
+    });
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      if (started || settled || stderrBytes >= MAX_LAUNCH_STDERR_BYTES) {
+        return;
+      }
+      const slice = chunk.subarray(0, MAX_LAUNCH_STDERR_BYTES - stderrBytes);
+      stderrChunks.push(slice);
+      stderrBytes += slice.length;
+    });
+
+    proc.stdin?.on('error', () => {
+      // Child close / protocol handlers report termination.
+    });
+
+    proc.stdout?.on('error', () => {
+      finishErr(invalidFrame());
+    });
+
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      if (settled) {
+        return;
+      }
+      try {
+        const frames = [...reader.read(chunk)];
+        for (let i = 0; i < frames.length; i += 1) {
+          if (handleFrame(frames[i], i === frames.length - 1)) {
+            return;
+          }
+        }
+      } catch {
+        finishErr(invalidFrame());
+      }
+    });
+
+    proc.stdout?.on('end', () => {
+      if (settled) {
+        return;
+      }
+      try {
+        reader.finish();
+      } catch {
+        finishErr(invalidFrame());
+      }
+    });
+
+    proc.once('close', code => {
+      resolveClosed(code ?? -1);
+      if (settled) {
+        return;
+      }
+      if (abortSignal?.aborted) {
+        finishOk(makeAbortedFrame());
+        return;
+      }
+      if (!started && resultFrame === undefined) {
+        const stderrText = Buffer.concat(stderrChunks).toString('utf8');
+        if (!retried && isDarwinNestedSeatbeltFailure(code, stderrText)) {
+          if (activateDarwinNestedSeatbeltFallback(executable)) {
+            settled = true;
+            cleanup();
+            resolve(runOnce(true));
+            return;
+          }
+          finishErr(
+            createLaunchError(
+              'Nested macOS Seatbelt sandbox blocked by RUN_REQUIRE_SANDBOX=1',
+            ),
+          );
+          return;
+        }
+        finishErr(
+          createLaunchError(sanitizeDiagnostic(stderrText) || undefined),
+        );
+        return;
+      }
+      finishErr(invalidFrame());
+    });
+
+    proc.stdin?.write(runFrame);
+    return promise;
+  };
+
+  return await runOnce(false);
 }
