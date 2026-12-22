@@ -609,41 +609,36 @@ func sendWasmFrame(out io.Writer, invocationID, sentinel string, outSeq *int, ki
 }
 
 func readWasmCancelLoop(r io.Reader, invocationID, sentinel string, cancel context.CancelCauseFunc) {
-	expectedSeq := 2
-	for {
-		var hdr [4]byte
-		if _, err := io.ReadFull(r, hdr[:]); err != nil {
-			cancel(errWasmAborted)
-			return
-		}
-		n := binary.BigEndian.Uint32(hdr[:])
-		if n == 0 || n > maxFrame {
-			cancel(errProtocol)
-			return
-		}
-		body := make([]byte, n)
-		if _, err := io.ReadFull(r, body); err != nil {
-			cancel(errWasmAborted)
-			return
-		}
-		var m response
-		dec := json.NewDecoder(bytes.NewReader(body))
-		if err := m.decode(dec); err != nil {
-			cancel(errProtocol)
-			return
-		}
-		if _, err := dec.Token(); err != io.EOF {
-			cancel(errProtocol)
-			return
-		}
-		if m.Type != "cancel" || m.InvocationID != invocationID || m.Sentinel != sentinel || m.FrameSeq != expectedSeq {
-			cancel(errProtocol)
-			return
-		}
-		expectedSeq++
+	var hdr [4]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		cancel(errWasmAborted)
 		return
 	}
+	n := binary.BigEndian.Uint32(hdr[:])
+	if n == 0 || n > maxFrame {
+		cancel(errProtocol)
+		return
+	}
+	body := make([]byte, n)
+	if _, err := io.ReadFull(r, body); err != nil {
+		cancel(errWasmAborted)
+		return
+	}
+	var m response
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if err := m.decode(dec); err != nil {
+		cancel(errProtocol)
+		return
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		cancel(errProtocol)
+		return
+	}
+	if m.Type != "cancel" || m.InvocationID != invocationID || m.Sentinel != sentinel || m.FrameSeq != 2 {
+		cancel(errProtocol)
+		return
+	}
+	cancel(errWasmAborted)
 }
 
 func validateWasmRunMessage(m *wasmRunMessage) error {
