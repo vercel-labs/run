@@ -60,6 +60,46 @@ if (result.status === 'completed') {
 Each run uses a fresh QuickJS context inside a one-shot native process. Top-level `await`
 and `return` are supported in `source`.
 
+## Sandboxed WebAssembly (`runWasm`)
+
+Use `runWasm()` to run untrusted WebAssembly or WASI (`wasi_snapshot_preview1`)
+binaries inside a fresh, one-shot, OS-jailed interpreter process. The worker
+locks down OS containment (Linux Bubblewrap + stacked `seccomp(TSYNC)` with
+W^X, macOS Seatbelt + rlimits, or Windows 0-capability AppContainer + Job
+Object + ACG W^X) **before** decoding, validating, or executing any WebAssembly
+bytecode — with zero JIT / `PROT_EXEC` pages and zero host filesystem, network,
+or environment access.
+
+```ts
+import { readFile } from 'node:fs/promises';
+import { runWasm } from 'run';
+
+// 1. Run a WASI command module (`_start`) with virtual read-only files:
+const cliResult = await runWasm({
+  wasm: await readFile('./tool.wasm'),
+  args: ['tool', '--format=json'],
+  env: { MODE: 'strict' },
+  stdin: 'input payload',
+  files: { '/config.json': '{"strict":true}' },
+  limits: {
+    timeoutMs: 5_000,
+    memoryLimitBytes: 32 * 1024 * 1024,
+    maxStdoutBytes: 1024 * 1024,
+  },
+});
+
+console.log(cliResult.exitCode, new TextDecoder().decode(cliResult.stdout));
+
+// 2. Call an exported WebAssembly function directly (supports i32, i64, f32, f64):
+const fnResult = await runWasm({
+  wasm: addModuleBytes,
+  exportName: 'add',
+  functionArgs: [20, 22],
+});
+
+console.log(fnResult.values); // [42]
+```
+
 ## Host functions
 
 A host function group becomes a global with the same name inside the sandbox.

@@ -82,5 +82,7 @@
   "dist/utils/serialization.js.map",
   "dist/utils/source-cache.js",
   "dist/utils/source-cache.js.map",
+  "dist/wasm.js",
+  "dist/wasm.js.map",
   "package.json"
 ]

@@ -46,6 +46,10 @@ and its credentials stay in your application.
 
 - Every invocation gets a fresh QuickJS context in a separate process, with no
   ambient Node.js, filesystem, module, or network access.
+- `runWasm()` executes untrusted WebAssembly / WASI modules in a fresh,
+  one-shot, OS-jailed interpreter process (zero JIT / `PROT_EXEC`, zero host
+  filesystem/network/env access, optional virtual read-only `files`, bounded
+  memory/timeout/stdout/stderr, and typed exported function calls).
 - A host function can interrupt a run for approval or authentication. The run
   resumes without repeating host calls that already completed.
 - Time, memory, result size, and concurrency are capped, per run or per runner.

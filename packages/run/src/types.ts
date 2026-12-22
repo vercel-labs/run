@@ -367,3 +367,130 @@ export interface SerializableError {
   code?: string;
   details?: unknown;
 }
+
+/** Supported WebAssembly numeric value types for exported function calls. */
+export type WasmValueType = 'i32' | 'i64' | 'f32' | 'f64';
+
+/** A JavaScript value representing a WebAssembly numeric scalar (`i64` uses `bigint`). */
+export type WasmValue = number | bigint;
+
+/** Explicitly typed WebAssembly numeric argument. */
+export type WasmTypedValue =
+  | { type: 'i32' | 'f32' | 'f64'; value: number }
+  | { type: 'i64'; value: bigint };
+
+/** Argument accepted by `runWasm({ exportName, functionArgs })`. */
+export type WasmFunctionArgument = WasmValue | WasmTypedValue;
+
+/** Resource ceilings applied to one WebAssembly sandbox invocation. */
+export interface RunWasmLimits {
+  /**
+   * Wall-clock ceiling for compiling, instantiating, and executing the module.
+   * Exceeding it fails with `RUN_TIMEOUT`.
+   *
+   * @default `30_000`
+   */
+  timeoutMs?: number;
+  /**
+   * Maximum WebAssembly linear memory in bytes (rounded up to 64 KiB pages).
+   *
+   * @default `64 * 1024 * 1024`
+   */
+  memoryLimitBytes?: number;
+  /**
+   * Maximum WebAssembly binary size in bytes.
+   *
+   * @default `16 * 1024 * 1024`
+   */
+  maxModuleBytes?: number;
+  /**
+   * Maximum captured WASI stdout bytes before truncation.
+   *
+   * @default `1024 * 1024`
+   */
+  maxStdoutBytes?: number;
+  /**
+   * Maximum captured WASI stderr bytes before truncation.
+   *
+   * @default `1024 * 1024`
+   */
+  maxStderrBytes?: number;
+  /**
+   * Maximum WASI stdin bytes.
+   *
+   * @default `4 * 1024 * 1024`
+   */
+  maxStdinBytes?: number;
+  /**
+   * Maximum combined byte size across all virtual read-only `files`.
+   *
+   * @default `16 * 1024 * 1024`
+   */
+  maxFileBytes?: number;
+}
+
+/** Optional deterministic WASI clock and randomness settings for `runWasm()`. */
+export interface RunWasmDeterminism {
+  /** Fixed WASI realtime clock timestamp in epoch milliseconds (`0` to `2^53 - 1`). */
+  dateNowMs?: number;
+  /**
+   * Deterministic seed for WASI `random_get` (`16` or `32` bytes as a
+   * `Uint8Array`, or a `32`-/`64`-character hex string).
+   */
+  randomSeed?: string | Uint8Array;
+}
+
+/** Input accepted by `runWasm()`. */
+export interface RunWasmInput {
+  /** Raw WebAssembly binary (`.wasm`). */
+  wasm: Uint8Array | ArrayBuffer;
+  /**
+   * Exported function name to invoke (for library or WASI reactor modules).
+   *
+   * - When omitted, executes the module's WASI `_start` entrypoint.
+   * - When provided, runs `_initialize` first if exported (unless
+   *   `exportName === '_initialize'`), then invokes `exportName` with
+   *   `functionArgs`.
+   */
+  exportName?: string;
+  /** Arguments passed to `exportName`. */
+  functionArgs?: readonly WasmFunctionArgument[];
+  /** Command-line arguments exposed to WASI `args_get`. Host argv is never inherited. */
+  args?: readonly string[];
+  /** Environment variables exposed to WASI `environ_get`. Host env is never inherited. */
+  env?: Readonly<Record<string, string>>;
+  /** Standard input exposed to WASI fd 0. */
+  stdin?: Uint8Array | string;
+  /**
+   * Virtual in-memory read-only filesystem mounted at `/` for WASI.
+   * Host filesystems are never exposed.
+   */
+  files?: Readonly<Record<string, Uint8Array | string>>;
+  /** Optional deterministic WASI clock / PRNG configuration. */
+  determinism?: RunWasmDeterminism;
+  /** Resource ceilings for this invocation. */
+  limits?: RunWasmLimits;
+  /** Signal that aborts the invocation and terminates the sandboxed worker. */
+  abortSignal?: AbortSignal;
+  /**
+   * Number of worker slots to leave free for concurrent invocations (same
+   * admission semantics as `run()`).
+   */
+  reserveWorkers?: number;
+}
+
+/** Result returned by `runWasm()`. */
+export interface RunWasmResult {
+  /** WASI process exit code (`0` on normal return or `proc_exit(0)`). */
+  exitCode: number;
+  /** Captured WASI stdout bytes. */
+  stdout: Uint8Array;
+  /** Captured WASI stderr bytes. */
+  stderr: Uint8Array;
+  /** `true` if stdout exceeded `limits.maxStdoutBytes` and was truncated. */
+  stdoutTruncated: boolean;
+  /** `true` if stderr exceeded `limits.maxStderrBytes` and was truncated. */
+  stderrTruncated: boolean;
+  /** Return values from `exportName` (`number` for `i32`/`f32`/`f64`, `bigint` for `i64`). */
+  values: WasmValue[];
+}

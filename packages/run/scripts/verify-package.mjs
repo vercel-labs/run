@@ -53,7 +53,7 @@ try {
     throw new Error(`npm pack did not return a JSON manifest:\n${stdout}`);
   }
   const [packed] = JSON.parse(stdout.slice(jsonStart));
-  if (packed.size > 20_000_000 || packed.unpackedSize > 42_000_000) {
+  if (packed.size > 20_000_000 || packed.unpackedSize > 45_000_000) {
     throw new Error(
       `Package size budget exceeded: ${packed.size} packed, ${packed.unpackedSize} unpacked.`,
     );
@@ -116,9 +116,18 @@ try {
     { env: commandEnvironment, maxBuffer: 10 * 1024 * 1024 },
   );
   const verificationSource = `
-    import { getHostFunctionContext, run } from 'run';
+    import { getHostFunctionContext, run, runWasm } from 'run';
     const completed = await run({ source: 'return 42;' });
     if (completed.status !== 'completed' || completed.value !== 42) throw new Error('completion failed');
+    const addWasm = new Uint8Array([
+      0, 97, 115, 109, 1, 0, 0, 0,
+      1, 7, 1, 96, 2, 127, 127, 1, 127,
+      3, 2, 1, 0,
+      7, 7, 1, 3, 97, 100, 100, 0, 0,
+      10, 9, 1, 7, 0, 32, 0, 32, 1, 106, 11,
+    ]);
+    const wasmRes = await runWasm({ wasm: addWasm, exportName: 'add', functionArgs: [20, 22] });
+    if (wasmRes.exitCode !== 0 || wasmRes.values[0] !== 42) throw new Error('runWasm failed');
     const hostCall = await run({
       source: 'return await tools.echo({ ok: true });',
       hostFunctions: { tools: { echo: input => input } },

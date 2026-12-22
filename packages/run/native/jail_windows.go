@@ -145,7 +145,7 @@ func validateJailChildArgs(args []string) (cacheDir string, isPrecompile bool, i
 	case 0:
 		return "", false, false, nil
 	case 1:
-		if args[0] == "--interpret" {
+		if args[0] == "--interpret" || args[0] == "--wasm" {
 			return "", false, true, nil
 		}
 	case 2:
