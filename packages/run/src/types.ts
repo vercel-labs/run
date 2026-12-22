@@ -431,7 +431,10 @@ export interface RunWasmLimits {
 
 /** Optional deterministic WASI clock and randomness settings for `runWasm()`. */
 export interface RunWasmDeterminism {
-  /** Fixed WASI realtime clock timestamp in epoch milliseconds (`0` to `2^53 - 1`). */
+  /**
+   * Fixed WASI realtime clock timestamp in epoch milliseconds
+   * (`0` to `18_446_744_073_709`, the maximum uint64 WASI nanosecond value).
+   */
   dateNowMs?: number;
   /**
    * Deterministic seed for WASI `random_get` (`16` or `32` bytes as a

@@ -14,6 +14,7 @@ import {
   RunProtocolError,
 } from '../errors.js';
 import { createPromiseWithResolvers } from '../utils/promise-with-resolvers.js';
+import { hasExactKeys, isPlainRecord } from '../utils/object-validation.js';
 import { parseJson } from '../utils/parse-json.js';
 import { wrapUserCode } from './guest-sources.js';
 import { getStandbyWorkerBudget, onWorkerLimitChange } from './max-workers.js';
@@ -1938,11 +1939,39 @@ const isValidWasmWireResultValue = (
   );
 };
 
+const BASE64_PATTERN =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u;
+
+const decodeValidatedBase64 = (encoded: string, maxBytes: number): Buffer => {
+  if (!BASE64_PATTERN.test(encoded)) {
+    throw invalidFrame();
+  }
+  const decoded = Buffer.from(encoded, 'base64');
+  if (decoded.byteLength > maxBytes) {
+    throw invalidFrame();
+  }
+  return decoded;
+};
+
 function parseWasmResultFrame(
   raw: Record<string, unknown>,
+  limits: { maxStdoutBytes: number; maxStderrBytes: number },
 ): WasmWorkerResultFrame {
   if (raw.success === true) {
     if (
+      !hasExactKeys(raw, [
+        'type',
+        'invocationId',
+        'sentinel',
+        'frameSeq',
+        'success',
+        'exitCode',
+        'stdoutBase64',
+        'stderrBase64',
+        'stdoutTruncated',
+        'stderrTruncated',
+        'values',
+      ]) ||
       typeof raw.exitCode !== 'number' ||
       !Number.isInteger(raw.exitCode) ||
       typeof raw.stdoutBase64 !== 'string' ||
@@ -1954,19 +1983,28 @@ function parseWasmResultFrame(
     ) {
       throw invalidFrame();
     }
+    decodeValidatedBase64(raw.stdoutBase64, limits.maxStdoutBytes);
+    decodeValidatedBase64(raw.stderrBase64, limits.maxStderrBytes);
     return raw as unknown as WasmWorkerSuccessFrame;
   }
   if (
     raw.success === false &&
-    typeof raw.error === 'object' &&
-    raw.error !== null &&
-    !Array.isArray(raw.error)
+    hasExactKeys(raw, [
+      'type',
+      'invocationId',
+      'sentinel',
+      'frameSeq',
+      'success',
+      'error',
+    ]) &&
+    isPlainRecord(raw.error)
   ) {
-    const errObj = raw.error as Record<string, unknown>;
+    const errObj = raw.error;
     if (
       typeof errObj.name !== 'string' ||
       typeof errObj.message !== 'string' ||
-      (errObj.code !== undefined && typeof errObj.code !== 'string')
+      (errObj.code !== undefined && typeof errObj.code !== 'string') ||
+      (errObj.stack !== undefined && typeof errObj.stack !== 'string')
     ) {
       throw invalidFrame();
     }
@@ -1977,7 +2015,9 @@ function parseWasmResultFrame(
 
 /**
  * Executes a single untrusted WebAssembly module inside a fresh, one-shot,
- * OS-jailed native worker (`--wasm`).
+ * OS-jailed native worker (`--wasm`). Awaits worker process exit before
+ * resolving or rejecting so admission reservations are never released while
+ * the OS child is still alive.
  *
  * @internal
  */
@@ -2023,6 +2063,8 @@ export async function executeWasmInProcess(
     let resultFrame: WasmWorkerResultFrame | undefined;
     let stderrBytes = 0;
     const stderrChunks: Buffer[] = [];
+    const { promise: closedPromise, resolve: resolveClosed } =
+      createPromiseWithResolvers<number>();
     const reader = new FrameReader({
       maxConsoleOutputBytes: request.options.maxStderrBytes,
       maxHostFunctionInputBytes: request.options.maxStdoutBytes,
@@ -2040,8 +2082,81 @@ export async function executeWasmInProcess(
       }
     };
 
+    async function awaitChildExit(): Promise<number> {
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        resolveClosed(proc.exitCode ?? -1);
+      }
+      const fallback = createPromiseWithResolvers<number>();
+      const timer = setTimeout(() => {
+        killChildProcess(proc);
+        proc.stdin?.destroy();
+        proc.stdout?.destroy();
+        proc.stderr?.destroy();
+        fallback.resolve(-1);
+      }, TERMINATE_FALLBACK_MS);
+      timer.unref();
+      try {
+        return await Promise.race([closedPromise, fallback.promise]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const makeAbortedFrame = (): WasmWorkerErrorFrame => ({
+      error: {
+        code: 'RUN_ABORTED',
+        message: 'WebAssembly execution was aborted.',
+        name: 'RunAbortedError',
+      },
+      frameSeq: 2,
+      invocationId: request.invocationId,
+      sentinel: request.sentinel,
+      success: false,
+      type: 'wasm-result',
+    });
+
     let hostTimer: ReturnType<typeof setTimeout> | undefined;
-    const onAbort = () => {
+    let removeAbortListener: (() => void) | undefined;
+
+    function cleanup(): void {
+      if (hostTimer !== undefined) {
+        clearTimeout(hostTimer);
+        hostTimer = undefined;
+      }
+      removeAbortListener?.();
+      removeAbortListener = undefined;
+      terminateChild();
+    }
+
+    function finishOk(value: WasmWorkerResultFrame): void {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      const finalValue =
+        abortSignal?.aborted && value.success ? makeAbortedFrame() : value;
+      cleanup();
+      const settleAfterExit = async (): Promise<WasmWorkerResultFrame> => {
+        await awaitChildExit();
+        return finalValue;
+      };
+      resolve(settleAfterExit());
+    }
+
+    function finishErr(error: Error): void {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      const rejectAfterExit = async (): Promise<WasmWorkerResultFrame> => {
+        await awaitChildExit();
+        throw error;
+      };
+      resolve(rejectAfterExit());
+    }
+
+    function onAbort(): void {
       if (settled) {
         return;
       }
@@ -2060,68 +2175,69 @@ export async function executeWasmInProcess(
         // Child may already be closing.
       }
       terminateChild();
-    };
+      finishOk(makeAbortedFrame());
+    }
 
-    const cleanup = () => {
+    function armHostTimer(delayMs: number): void {
       if (hostTimer !== undefined) {
         clearTimeout(hostTimer);
-        hostTimer = undefined;
       }
-      abortSignal?.removeEventListener('abort', onAbort);
-      terminateChild();
-    };
-
-    const finishOk = (value: WasmWorkerResultFrame) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      cleanup();
-      resolve(value);
-    };
-
-    const finishErr = (error: Error) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      cleanup();
-      reject(error);
-    };
+      hostTimer = setTimeout(
+        () => {
+          finishOk({
+            error: {
+              code: 'RUN_TIMEOUT',
+              details: { timeoutMs },
+              message: `WebAssembly execution timed out after ${timeoutMs}ms.`,
+              name: 'RunTimeoutError',
+            },
+            frameSeq: 2,
+            invocationId: request.invocationId,
+            sentinel: request.sentinel,
+            success: false,
+            type: 'wasm-result',
+          });
+        },
+        Math.min(2_147_483_647, delayMs),
+      );
+      hostTimer.unref();
+    }
 
     const handleFrame = (raw: unknown, isLast: boolean): boolean => {
-      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      if (!isPlainRecord(raw)) {
         throw invalidFrame();
       }
-      const envelope = raw as Record<string, unknown>;
       if (
-        envelope.invocationId !== request.invocationId ||
-        envelope.sentinel !== request.sentinel ||
-        envelope.frameSeq !== expectedSeq
+        raw.invocationId !== request.invocationId ||
+        raw.sentinel !== request.sentinel ||
+        raw.frameSeq !== expectedSeq
       ) {
         throw invalidFrame();
       }
       expectedSeq += 1;
-      if (envelope.type === 'started') {
+      if (raw.type === 'started') {
         if (started || resultFrame !== undefined) {
           throw invalidFrame();
         }
         started = true;
+        // Re-arm host backstop once the worker has finished spawning and
+        // reading the run frame so OS launch latency never steals guest time.
+        armHostTimer(timeoutMs + 1000);
         onStarted?.();
         return false;
       }
-      if (envelope.type === 'wasm-result') {
+      if (raw.type === 'wasm-result') {
         if (resultFrame !== undefined) {
           throw invalidFrame();
         }
-        const parsed = parseWasmResultFrame(envelope);
+        const parsed = parseWasmResultFrame(raw, request.options);
         if (parsed.success && !started) {
           throw invalidFrame();
         }
         resultFrame = parsed;
         return false;
       }
-      if (envelope.type === 'ready') {
+      if (raw.type === 'ready') {
         if (resultFrame === undefined || !isLast) {
           throw invalidFrame();
         }
@@ -2131,35 +2247,23 @@ export async function executeWasmInProcess(
       throw invalidFrame();
     };
 
-    abortSignal?.addEventListener('abort', onAbort, { once: true });
+    if (abortSignal) {
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+      removeAbortListener = () => {
+        abortSignal.removeEventListener('abort', onAbort);
+      };
+    }
     if (abortSignal?.aborted) {
-      finishErr(new Error('WebAssembly execution was aborted.'));
+      finishOk(makeAbortedFrame());
       return promise;
     }
 
-    // Host-side safety backstop slightly beyond the worker's own deadline so
-    // even a wedged OS process is always terminated and cleaned up.
-    hostTimer = setTimeout(
-      () => {
-        finishOk({
-          error: {
-            code: 'RUN_TIMEOUT',
-            details: { timeoutMs },
-            message: `WebAssembly execution timed out after ${timeoutMs}ms.`,
-            name: 'RunTimeoutError',
-          },
-          frameSeq: 2,
-          invocationId: request.invocationId,
-          sentinel: request.sentinel,
-          success: false,
-          type: 'wasm-result',
-        });
-      },
-      Math.min(2_147_483_647, timeoutMs + 500),
-    );
-    hostTimer.unref();
+    // Generous launch/transfer watchdog until 'started' arrives; tightened to
+    // timeoutMs + 1000ms once the worker begins executing the Wasm module.
+    armHostTimer(Math.max(10_000, timeoutMs + 5000));
 
     proc.on('error', error => {
+      resolveClosed(-1);
       finishErr(createLaunchError(sanitizeDiagnostic(error.message)));
     });
 
@@ -2211,22 +2315,12 @@ export async function executeWasmInProcess(
     });
 
     proc.once('close', code => {
+      resolveClosed(code ?? -1);
       if (settled) {
         return;
       }
       if (abortSignal?.aborted) {
-        finishOk({
-          error: {
-            code: 'RUN_ABORTED',
-            message: 'WebAssembly execution was aborted.',
-            name: 'RunAbortedError',
-          },
-          frameSeq: 2,
-          invocationId: request.invocationId,
-          sentinel: request.sentinel,
-          success: false,
-          type: 'wasm-result',
-        });
+        finishOk(makeAbortedFrame());
         return;
       }
       if (!started && resultFrame === undefined) {

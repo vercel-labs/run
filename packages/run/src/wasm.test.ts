@@ -865,10 +865,34 @@ describe('runWasm()', () => {
       await expect(
         runWasm({ exportName: 'add', functionArgs: [1, 2], wasm: addI32Wasm }),
       ).rejects.toBeInstanceOf(RunConcurrencyError);
+      // Shared admission: run() must also see the active runWasm() worker slot.
+      await expect(run({ source: 'return 1;' })).rejects.toBeInstanceOf(
+        RunConcurrencyError,
+      );
     } finally {
       controller.abort();
       await first.catch(() => {});
     }
+
+    // WASI uint64 nanosecond ceiling for determinism.dateNowMs.
+    await expect(
+      runWasm({
+        determinism: { dateNowMs: 18_446_744_073_710 },
+        wasm: addI32Wasm,
+      }),
+    ).rejects.toBeInstanceOf(TypeError);
+
+    // Oversized Wasm table declaration must be rejected before allocation.
+    const hugeTableWasm = wasmModule(
+      section(1, vec([funcType([], [])])),
+      section(3, vec([[0]])),
+      section(4, vec([[112, 0, ...uleb(100_000_000)]])),
+      section(7, vec([exportItem('_start', 0, 0)])),
+      section(10, vec([codeBody([], [])])),
+    );
+    await expect(runWasm({ wasm: hugeTableWasm })).rejects.toMatchObject({
+      code: 'RUN_WASM_COMPILE_ERROR',
+    });
   });
 
   it('preserves outer HostFunctionContext ALS when called nested inside run()', async () => {

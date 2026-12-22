@@ -37,6 +37,9 @@ const DEFAULT_WASM_MAX_STDERR_BYTES = 1024 * 1024;
 const DEFAULT_WASM_MAX_STDIN_BYTES = 4 * 1024 * 1024;
 const DEFAULT_WASM_MAX_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_WASM_OUTPUT_LIMIT = 16 * 1024 * 1024;
+const MAX_WASM_WIRE_PAYLOAD_BYTES = 40 * 1024 * 1024;
+const MAX_WASM_ARGS_ENV_BYTES = 256 * 1024;
+const MAX_WASI_DATE_NOW_MS = 18_446_744_073_709;
 const MAX_WASM_LIMIT_VALUE = 2_147_483_647;
 const MAX_WASM_ARGS_COUNT = 1024;
 const MAX_WASM_ENV_COUNT = 1024;
@@ -90,11 +93,13 @@ const normalizeWasmLimits = (
       limits?.maxFileBytes,
       DEFAULT_WASM_MAX_FILE_BYTES,
       'limits.maxFileBytes',
+      MAX_WASM_WIRE_PAYLOAD_BYTES,
     ),
     maxModuleBytes: positiveInteger(
       limits?.maxModuleBytes,
       DEFAULT_WASM_MAX_MODULE_BYTES,
       'limits.maxModuleBytes',
+      MAX_WASM_WIRE_PAYLOAD_BYTES,
     ),
     maxStderrBytes: positiveInteger(
       limits?.maxStderrBytes,
@@ -106,6 +111,7 @@ const normalizeWasmLimits = (
       limits?.maxStdinBytes,
       DEFAULT_WASM_MAX_STDIN_BYTES,
       'limits.maxStdinBytes',
+      MAX_WASM_WIRE_PAYLOAD_BYTES,
     ),
     maxStdoutBytes: positiveInteger(
       limits?.maxStdoutBytes,
@@ -249,12 +255,17 @@ const normalizeArgs = (args: readonly string[] | undefined): string[] => {
     );
   }
   const out: string[] = [];
+  let totalBytes = 0;
   for (let i = 0; i < args.length; i += 1) {
     const item = args[i];
     if (typeof item !== 'string' || item.includes('\u0000')) {
       throw new TypeError(
         `args[${i}] must be a string without NUL characters.`,
       );
+    }
+    totalBytes += Buffer.byteLength(item);
+    if (totalBytes > MAX_WASM_ARGS_ENV_BYTES) {
+      throw new RunSourceTooLargeError(totalBytes, MAX_WASM_ARGS_ENV_BYTES);
     }
     out.push(item);
   }
@@ -278,6 +289,7 @@ const normalizeEnv = (
     );
   }
   const out: Record<string, string> = Object.create(null);
+  let totalBytes = 0;
   for (const [key, descriptor] of entries) {
     if (!descriptor.enumerable) {
       continue;
@@ -295,6 +307,10 @@ const normalizeEnv = (
       throw new TypeError(
         `env.${key} must have a valid key and string value without NUL bytes.`,
       );
+    }
+    totalBytes += Buffer.byteLength(key) + Buffer.byteLength(descriptor.value);
+    if (totalBytes > MAX_WASM_ARGS_ENV_BYTES) {
+      throw new RunSourceTooLargeError(totalBytes, MAX_WASM_ARGS_ENV_BYTES);
     }
     out[key] = descriptor.value;
   }
@@ -321,9 +337,13 @@ const validateVirtualFilePath = (raw: string): string => {
 const normalizeFiles = (
   files: Readonly<Record<string, Uint8Array | string>> | undefined,
   maxFileBytes: number,
-): { path: string; contentBase64: string }[] | undefined => {
+  remainingWireBytes: number,
+): {
+  entries: { path: string; contentBase64: string }[] | undefined;
+  totalBytes: number;
+} => {
   if (files === undefined) {
-    return undefined;
+    return { entries: undefined, totalBytes: 0 };
   }
   if (!isPlainRecord(files)) {
     throw new TypeError('files must be a plain object when provided.');
@@ -368,12 +388,18 @@ const normalizeFiles = (
     if (totalBytes > maxFileBytes) {
       throw new RunSourceTooLargeError(totalBytes, maxFileBytes);
     }
+    if (totalBytes > remainingWireBytes) {
+      throw new RunSourceTooLargeError(
+        totalBytes + (MAX_WASM_WIRE_PAYLOAD_BYTES - remainingWireBytes),
+        MAX_WASM_WIRE_PAYLOAD_BYTES,
+      );
+    }
     out.push({
       contentBase64: bytes.toString('base64'),
       path: normalizedPath,
     });
   }
-  return out.length > 0 ? out : undefined;
+  return { entries: out.length > 0 ? out : undefined, totalBytes };
 };
 
 const normalizeDeterminism = (
@@ -390,10 +416,11 @@ const normalizeDeterminism = (
     if (
       typeof determinism.dateNowMs !== 'number' ||
       !Number.isSafeInteger(determinism.dateNowMs) ||
-      determinism.dateNowMs < 0
+      determinism.dateNowMs < 0 ||
+      determinism.dateNowMs > MAX_WASI_DATE_NOW_MS
     ) {
       throw new TypeError(
-        'determinism.dateNowMs must be a non-negative safe integer.',
+        `determinism.dateNowMs must be an integer between 0 and ${MAX_WASI_DATE_NOW_MS}.`,
       );
     }
     ({ dateNowMs } = determinism);
@@ -478,9 +505,10 @@ const normalizeFunctionArgs = (
 const normalizeStdin = (
   stdin: Uint8Array | string | undefined,
   maxStdinBytes: number,
-): string | undefined => {
+  remainingWireBytes: number,
+): { base64: string | undefined; bytes: number } => {
   if (stdin === undefined) {
-    return undefined;
+    return { base64: undefined, bytes: 0 };
   }
   let stdinBytes: Buffer;
   if (typeof stdin === 'string') {
@@ -493,7 +521,18 @@ const normalizeStdin = (
   if (stdinBytes.byteLength > maxStdinBytes) {
     throw new RunSourceTooLargeError(stdinBytes.byteLength, maxStdinBytes);
   }
-  return stdinBytes.byteLength > 0 ? stdinBytes.toString('base64') : undefined;
+  if (stdinBytes.byteLength > remainingWireBytes) {
+    throw new RunSourceTooLargeError(
+      stdinBytes.byteLength +
+        (MAX_WASM_WIRE_PAYLOAD_BYTES - remainingWireBytes),
+      MAX_WASM_WIRE_PAYLOAD_BYTES,
+    );
+  }
+  return {
+    base64:
+      stdinBytes.byteLength > 0 ? stdinBytes.toString('base64') : undefined,
+    bytes: stdinBytes.byteLength,
+  };
 };
 
 const normalizeReserveWorkers = (
@@ -512,6 +551,7 @@ const normalizeWasmRequest = (
   input: RunWasmInput,
 ): {
   abortSignal: AbortSignal | undefined;
+  additionalMemoryBytes: number;
   limits: NormalizedWasmLimits;
   request: WasmWorkerRequest;
   reserveWorkers: number;
@@ -535,8 +575,16 @@ const normalizeWasmRequest = (
   const functionArgs = normalizeFunctionArgs(input.functionArgs, exportName);
   const args = normalizeArgs(input.args);
   const env = normalizeEnv(input.env);
-  const stdinBase64 = normalizeStdin(input.stdin, limits.maxStdinBytes);
-  const files = normalizeFiles(input.files, limits.maxFileBytes);
+  const stdinResult = normalizeStdin(
+    input.stdin,
+    limits.maxStdinBytes,
+    MAX_WASM_WIRE_PAYLOAD_BYTES - wasmBytes.byteLength,
+  );
+  const filesResult = normalizeFiles(
+    input.files,
+    limits.maxFileBytes,
+    MAX_WASM_WIRE_PAYLOAD_BYTES - wasmBytes.byteLength - stdinResult.bytes,
+  );
   const determinism = normalizeDeterminism(input.determinism);
   const reserveWorkers = normalizeReserveWorkers(input.reserveWorkers);
 
@@ -562,13 +610,19 @@ const normalizeWasmRequest = (
     ...(functionArgs === undefined ? {} : { functionArgs }),
     ...(args.length === 0 ? {} : { args }),
     ...(env === undefined ? {} : { env }),
-    ...(stdinBase64 === undefined ? {} : { stdinBase64 }),
-    ...(files === undefined ? {} : { files }),
+    ...(stdinResult.base64 === undefined
+      ? {}
+      : { stdinBase64: stdinResult.base64 }),
+    ...(filesResult.entries === undefined
+      ? {}
+      : { files: filesResult.entries }),
     ...(determinism === undefined ? {} : { determinism }),
   };
 
   return {
     abortSignal: input.abortSignal,
+    additionalMemoryBytes:
+      wasmBytes.byteLength + stdinResult.bytes + filesResult.totalBytes,
     limits,
     request,
     reserveWorkers,
@@ -587,8 +641,13 @@ const normalizeWasmRequest = (
  */
 export const runWasm = async (input: RunWasmInput): Promise<RunWasmResult> =>
   await exitHostFunctionContext(async () => {
-    const { abortSignal, limits, request, reserveWorkers } =
-      normalizeWasmRequest(input);
+    const {
+      abortSignal,
+      additionalMemoryBytes,
+      limits,
+      request,
+      reserveWorkers,
+    } = normalizeWasmRequest(input);
 
     if (abortSignal?.aborted) {
       throw new RunAbortedError();
@@ -597,6 +656,7 @@ export const runWasm = async (input: RunWasmInput): Promise<RunWasmResult> =>
     const active = getActiveWorkerReservations();
     const maxWorkers = getMaxWorkers({
       activeInvocations: active,
+      additionalMemoryBytes,
       memoryLimitBytes: limits.memoryLimitBytes,
     });
     if (active + reserveWorkers >= maxWorkers) {
@@ -608,7 +668,7 @@ export const runWasm = async (input: RunWasmInput): Promise<RunWasmResult> =>
 
     const reservation = reserveWorkerMemory(
       limits.memoryLimitBytes,
-      0,
+      additionalMemoryBytes,
       reserveWorkers,
     );
     if (reservation === undefined) {

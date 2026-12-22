@@ -29,11 +29,19 @@ import (
 
 const (
 	// Maximum combined stdout + stderr capture size allowed inside one 64 MiB wire frame.
-	maxWasmOutputLimit = 16 << 20
-	maxWasmArgsCount   = 1024
-	maxWasmEnvCount    = 1024
-	maxWasmFilesCount  = 1024
-	maxWasmErrMessage  = 2048
+	maxWasmOutputLimit   = 16 << 20
+	maxWasmArgsCount     = 1024
+	maxWasmEnvCount      = 1024
+	maxWasmFilesCount    = 1024
+	maxWasmErrMessage    = 2048
+	maxWasiDateNowMs     = 18_446_744_073_709 // floor((2^64 - 1) / 1e6) ns
+	maxWasmTables        = 16
+	maxWasmTableElements = 65536 // 65536 * 8 bytes = 512 KiB max aggregate table storage
+	maxWasmTypes         = 65536
+	maxWasmFunctions     = 100000
+	maxWasmGlobals       = 65536
+	maxWasmElements      = 65536
+	maxWasmDataSegments  = 65536
 )
 
 type wasmValueWire struct {
@@ -585,6 +593,132 @@ func wasmMemoryLimitPages(memoryLimitBytes int) uint32 {
 	return uint32(pages)
 }
 
+func readULEB32(data []byte, pos int) (uint32, int, bool) {
+	var result uint32
+	var shift uint
+	for i := 0; i < 5; i++ {
+		if pos >= len(data) {
+			return 0, pos, false
+		}
+		b := data[pos]
+		pos++
+		if i == 4 && b >= 0x10 {
+			return 0, pos, false
+		}
+		result |= uint32(b&0x7f) << shift
+		if b&0x80 == 0 {
+			return result, pos, true
+		}
+		shift += 7
+	}
+	return 0, pos, false
+}
+
+// validateWasmBinaryBudgets inspects WebAssembly binary section headers before
+// CompileModule so adversarial modules cannot bypass linear-memory caps via
+// oversized reference tables (e.g. `(table 100000000 funcref)`), unbounded
+// `table.grow`, or pathological metadata counts.
+func validateWasmBinaryBudgets(wasmBytes []byte, memoryLimitBytes int) (hasUnboundedTable bool, fail *failure) {
+	if len(wasmBytes) < 8 || !bytes.Equal(wasmBytes[:8], []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}) {
+		// Let wazero report the exact compile/header error.
+		return false, nil
+	}
+	maxElems := uint64(memoryLimitBytes / 1024)
+	if maxElems < 1024 {
+		maxElems = 1024
+	}
+	if maxElems > maxWasmTableElements {
+		maxElems = maxWasmTableElements
+	}
+	compileErr := func(msg string) (bool, *failure) {
+		return false, &failure{
+			Code:    "RUN_WASM_COMPILE_ERROR",
+			Name:    "RunError",
+			Message: msg,
+		}
+	}
+
+	pos := 8
+	var totalTables uint64
+	var totalTableMin uint64
+	var totalTableMax uint64
+	for pos < len(wasmBytes) {
+		secID := wasmBytes[pos]
+		pos++
+		secSize, nextPos, ok := readULEB32(wasmBytes, pos)
+		if !ok || int64(nextPos)+int64(secSize) > int64(len(wasmBytes)) {
+			// Truncated/malformed section: let wazero report the compile error.
+			return hasUnboundedTable, nil
+		}
+		secEnd := nextPos + int(secSize)
+		secPos := nextPos
+		pos = secEnd
+
+		switch secID {
+		case 1: // Type section
+			if count, _, ok := readULEB32(wasmBytes, secPos); ok && count > maxWasmTypes {
+				return compileErr(fmt.Sprintf("WebAssembly type section count %d exceeds limit of %d.", count, maxWasmTypes))
+			}
+		case 3: // Function section
+			if count, _, ok := readULEB32(wasmBytes, secPos); ok && count > maxWasmFunctions {
+				return compileErr(fmt.Sprintf("WebAssembly function count %d exceeds limit of %d.", count, maxWasmFunctions))
+			}
+		case 4: // Table section
+			count, cur, ok := readULEB32(wasmBytes, secPos)
+			if !ok {
+				return hasUnboundedTable, nil
+			}
+			totalTables += uint64(count)
+			if totalTables > maxWasmTables {
+				return compileErr(fmt.Sprintf("WebAssembly table count %d exceeds limit of %d.", totalTables, maxWasmTables))
+			}
+			for i := uint32(0); i < count; i++ {
+				if cur+2 > secEnd {
+					return hasUnboundedTable, nil
+				}
+				// elemType (funcref/externref) + limits flags
+				flags := wasmBytes[cur+1]
+				cur += 2
+				minVal, nextCur, ok := readULEB32(wasmBytes, cur)
+				if !ok || nextCur > secEnd {
+					return hasUnboundedTable, nil
+				}
+				cur = nextCur
+				totalTableMin += uint64(minVal)
+				if uint64(minVal) > maxElems || totalTableMin > maxElems {
+					return compileErr(fmt.Sprintf("WebAssembly table initial size exceeds limit of %d elements.", maxElems))
+				}
+				if flags&0x01 != 0 {
+					maxVal, nextCur, ok := readULEB32(wasmBytes, cur)
+					if !ok || nextCur > secEnd {
+						return hasUnboundedTable, nil
+					}
+					cur = nextCur
+					totalTableMax += uint64(maxVal)
+					if uint64(maxVal) > maxElems || totalTableMax > maxElems {
+						return compileErr(fmt.Sprintf("WebAssembly table maximum size exceeds limit of %d elements.", maxElems))
+					}
+				} else {
+					hasUnboundedTable = true
+				}
+			}
+		case 6: // Global section
+			if count, _, ok := readULEB32(wasmBytes, secPos); ok && count > maxWasmGlobals {
+				return compileErr(fmt.Sprintf("WebAssembly global count %d exceeds limit of %d.", count, maxWasmGlobals))
+			}
+		case 9: // Element section
+			if count, _, ok := readULEB32(wasmBytes, secPos); ok && count > maxWasmElements {
+				return compileErr(fmt.Sprintf("WebAssembly element segment count %d exceeds limit of %d.", count, maxWasmElements))
+			}
+		case 11: // Data section
+			if count, _, ok := readULEB32(wasmBytes, secPos); ok && count > maxWasmDataSegments {
+				return compileErr(fmt.Sprintf("WebAssembly data segment count %d exceeds limit of %d.", count, maxWasmDataSegments))
+			}
+		}
+	}
+	return hasUnboundedTable, nil
+}
+
 func sendWasmFrame(out io.Writer, invocationID, sentinel string, outSeq *int, kind string, msg fields) error {
 	seq := *outSeq
 	payload := fields{
@@ -662,7 +796,7 @@ func validateWasmRunMessage(m *wasmRunMessage) error {
 		return errProtocol
 	}
 	if m.Determinism != nil {
-		if m.Determinism.DateNowMs != nil && (*m.Determinism.DateNowMs < 0 || *m.Determinism.DateNowMs > (1<<53)-1) {
+		if m.Determinism.DateNowMs != nil && (*m.Determinism.DateNowMs < 0 || *m.Determinism.DateNowMs > maxWasiDateNowMs) {
 			return errProtocol
 		}
 		if m.Determinism.RandomSeed != "" {
@@ -787,10 +921,22 @@ func executeWasmModule(ctx context.Context, m *wasmRunMessage) wasmExecutionOutc
 		}
 	}
 
+	hasUnboundedTable, budgetFail := validateWasmBinaryBudgets(wasmBytes, o.MemoryLimitBytes)
+	if budgetFail != nil {
+		return wasmExecutionOutcome{problem: budgetFail}
+	}
+
+	features := api.CoreFeaturesV2
+	if hasUnboundedTable {
+		// Disable reference-types (which gates table.grow) when any table omits an
+		// explicit upper bound so tables can never grow past the validated ceiling.
+		features = features.SetEnabled(api.CoreFeatureReferenceTypes, false)
+	}
+
 	// Interpreter engine: zero JIT, zero PROT_EXEC, sub-millisecond compile,
 	// deterministic context cancellation on every call and loop backedge.
 	rCfg := wazero.NewRuntimeConfigInterpreter().
-		WithCoreFeatures(api.CoreFeaturesV2).
+		WithCoreFeatures(features).
 		WithMemoryLimitPages(wasmMemoryLimitPages(o.MemoryLimitBytes)).
 		WithCloseOnContextDone(true).
 		WithDebugInfoEnabled(false)
@@ -911,7 +1057,7 @@ func executeWasmModule(ctx context.Context, m *wasmRunMessage) wasmExecutionOutc
 		modCfg = modCfg.WithFSConfig(wazero.NewFSConfig().WithFSMount(virtualFS, "/"))
 	}
 
-	buildOutcome := func(exitCode int, values []wasmValueWire, problem *failure) wasmExecutionOutcome {
+	buildSuccessOutcome := func(exitCode int, values []wasmValueWire) wasmExecutionOutcome {
 		stdout, stdoutTrunc := stdoutBuf.snapshot()
 		stderr, stderrTrunc := stderrBuf.snapshot()
 		return wasmExecutionOutcome{
@@ -921,7 +1067,6 @@ func executeWasmModule(ctx context.Context, m *wasmRunMessage) wasmExecutionOutc
 			stdoutTruncated: stdoutTrunc,
 			stderrTruncated: stderrTrunc,
 			values:          values,
-			problem:         problem,
 		}
 	}
 
@@ -930,7 +1075,10 @@ func executeWasmModule(ctx context.Context, m *wasmRunMessage) wasmExecutionOutc
 		modCfg = modCfg.WithStartFunctions("_start")
 		_, err = rt.InstantiateModule(ctx, compiled, modCfg)
 		exitCode, problem := classifyWasmCallError(ctx, o.TimeoutMs, err)
-		return buildOutcome(exitCode, nil, problem)
+		if problem != nil {
+			return wasmExecutionOutcome{problem: problem}
+		}
+		return buildSuccessOutcome(exitCode, nil)
 	}
 
 	// Reactor / Library mode: instantiate without _start, run _initialize if
@@ -939,41 +1087,52 @@ func executeWasmModule(ctx context.Context, m *wasmRunMessage) wasmExecutionOutc
 	mod, err := rt.InstantiateModule(ctx, compiled, modCfg)
 	if err != nil {
 		exitCode, problem := classifyWasmCallError(ctx, o.TimeoutMs, err)
-		return buildOutcome(exitCode, nil, problem)
+		if problem != nil {
+			return wasmExecutionOutcome{problem: problem}
+		}
+		return buildSuccessOutcome(exitCode, nil)
 	}
 
 	if m.ExportName != "_initialize" {
 		if initFn := mod.ExportedFunction("_initialize"); initFn != nil {
 			if _, err := initFn.Call(ctx); err != nil {
 				exitCode, problem := classifyWasmCallError(ctx, o.TimeoutMs, err)
-				return buildOutcome(exitCode, nil, problem)
+				if problem != nil {
+					return wasmExecutionOutcome{problem: problem}
+				}
+				return buildSuccessOutcome(exitCode, nil)
 			}
 		}
 	}
 
 	fn := mod.ExportedFunction(m.ExportName)
 	if fn == nil {
-		return buildOutcome(0, nil, &failure{
-			Code:    "RUN_WASM_EXPORT_ERROR",
-			Name:    "RunError",
-			Message: fmt.Sprintf("WebAssembly module does not export function %q.", m.ExportName),
-		})
+		return wasmExecutionOutcome{
+			problem: &failure{
+				Code:    "RUN_WASM_EXPORT_ERROR",
+				Name:    "RunError",
+				Message: fmt.Sprintf("WebAssembly module does not export function %q.", m.ExportName),
+			},
+		}
 	}
 	encodedArgs, fail := encodeWasmFunctionArgs(fn.Definition().ParamTypes(), m.FunctionArgs)
 	if fail != nil {
-		return buildOutcome(0, nil, fail)
+		return wasmExecutionOutcome{problem: fail}
 	}
 
 	rawResults, err := fn.Call(ctx, encodedArgs...)
 	if err != nil {
 		exitCode, problem := classifyWasmCallError(ctx, o.TimeoutMs, err)
-		return buildOutcome(exitCode, nil, problem)
+		if problem != nil {
+			return wasmExecutionOutcome{problem: problem}
+		}
+		return buildSuccessOutcome(exitCode, nil)
 	}
 	wireValues, fail := encodeWasmFunctionResults(fn.Definition().ResultTypes(), rawResults)
 	if fail != nil {
-		return buildOutcome(0, nil, fail)
+		return wasmExecutionOutcome{problem: fail}
 	}
-	return buildOutcome(0, wireValues, nil)
+	return buildSuccessOutcome(0, wireValues)
 }
 
 func serveWasm(r io.Reader, out io.Writer, cfg serveConfig) error {
@@ -996,9 +1155,23 @@ func serveWasm(r io.Reader, out io.Writer, cfg serveConfig) error {
 	}
 
 	outSeq := 1
-	// Lock down OS sandbox (Linux seccomp(TSYNC) + W^X, macOS PT_DENY_ATTACH +
-	// rlimits, Windows ACG W^X) BEFORE decoding, validating, compiling, or
-	// executing a single byte of untrusted WebAssembly.
+	// Bound Go heap and OS data-segment memory before decoding or compiling any
+	// untrusted WebAssembly bytes, then lock down OS sandboxing (Linux seccomp
+	// + W^X, macOS PT_DENY_ATTACH + rlimits, Windows ACG W^X).
+	if err := applyWasmProcessMemoryLimit(m.Options.MemoryLimitBytes, cfg.sandboxed); err != nil {
+		problem := &failure{
+			Code:    "RUN_ERROR",
+			Name:    "RunError",
+			Message: "Sandbox memory limit failed: " + err.Error(),
+		}
+		if sendErr := sendWasmFrame(out, m.InvocationID, m.Sentinel, &outSeq, "wasm-result", fields{
+			"success": false,
+			"error":   problem,
+		}); sendErr != nil {
+			return sendErr
+		}
+		return sendWasmFrame(out, m.InvocationID, m.Sentinel, &outSeq, "ready", nil)
+	}
 	if cfg.sandboxed {
 		if err := hardenProcess(); err != nil {
 			problem := &failure{

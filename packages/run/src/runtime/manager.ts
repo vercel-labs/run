@@ -73,6 +73,7 @@ import type {
 } from '../types.js';
 import {
   canReclaimWorkerMemory,
+  getActiveWorkerReservations,
   getMaxWorkers,
   markWorkerMemoryStarted,
   releaseWorkerMemory,
@@ -492,9 +493,11 @@ export async function runManaged(input: InternalRunInput): Promise<RunResult> {
       },
     );
   }
+  const totalActive = () =>
+    Math.max(activeInvocations, getActiveWorkerReservations());
   const capacity = () =>
     getMaxWorkers({
-      activeInvocations,
+      activeInvocations: totalActive(),
       additionalMemoryBytes: syncBridgeBytes,
       memoryLimitBytes: normalizedOptions.memoryLimitBytes,
     });
@@ -513,7 +516,8 @@ export async function runManaged(input: InternalRunInput): Promise<RunResult> {
       maxWorkers = capacity();
     }
   }
-  if (activeInvocations >= maxWorkers) {
+  const activeCount = totalActive();
+  if (activeCount >= maxWorkers) {
     throw new RunConcurrencyError(maxWorkers);
   }
   const memoryReservation = reserveWorkerMemory(
@@ -522,10 +526,10 @@ export async function runManaged(input: InternalRunInput): Promise<RunResult> {
     reserveWorkers,
   );
   if (memoryReservation === undefined) {
-    throw new RunConcurrencyError(Math.max(1, activeInvocations));
+    throw new RunConcurrencyError(Math.max(1, activeCount));
   }
   if (
-    reserveWorkers > maxWorkers - activeInvocations - 1 ||
+    reserveWorkers > maxWorkers - activeCount - 1 ||
     memoryReservation === 'reserve'
   ) {
     if (memoryReservation !== 'reserve') {
